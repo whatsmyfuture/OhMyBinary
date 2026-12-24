@@ -354,7 +354,7 @@ final class V2FeatureChecks {
         var data = new Analysis(img);
         var mcp = new McpServer(data);
         String init = mcp.handleRequest("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
-        check(init.contains("\"version\":\"2.0.1\""), "MCP server reports version 2.0.1");
+        check(init.contains("\"version\":\"2.1.0\""), "MCP server reports version 2.1.0");
         String list = mcp.handleRequest("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");
         for (String tool : List.of("get_binary_fingerprint", "analyze_obfuscation_metrics", "analyze_cpp_eh",
                 "analyze_go_rust_metadata", "explore_partial_cfg", "get_call_sites", "lookup_api_signature", "simplify_mba_egraph")) {

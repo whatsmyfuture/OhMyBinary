@@ -16,10 +16,11 @@ final class Symbols {
         pe = new PeNames(image);
         for (var e : image.elfSymbols().entrySet()) {
             long rva = e.getKey();
-            String sym = e.getValue();
+            String rawSym = e.getValue();
+            String sym = Demangler.demangle(rawSym);
             if (image.at(rva) != null) {
-                identify(rva, sym, "ELF symbol");
-                if (sym.equals("main") && function(rva)) main = rva;
+                identify(rva, sym, sym.equals(rawSym) ? "ELF symbol" : "ELF symbol (demangled)");
+                if (rawSym.equals("main") && function(rva)) main = rva;
             } else {
                 dataSymbols.putIfAbsent(rva, sym);
             }
@@ -115,6 +116,19 @@ final class Symbols {
         if (image.at(at) == null || names.containsKey(at)) return;
         names.put(at, name);
         hints.put(at, reason);
+    }
+
+    void applyDwarfSymbol(long at, String name) {
+        if (name == null || name.isBlank() || user.containsKey(at)) return;
+        if (image.at(at) != null) {
+            String existing = names.get(at);
+            if (existing == null || existing.equals("_start") || existing.equals("start") || existing.startsWith("sub_")) {
+                names.put(at, name);
+                hints.put(at, "DWARF debug_info");
+            }
+        } else if (image.sectionAt(at) != null) {
+            dataSymbols.putIfAbsent(at, name);
+        }
     }
 
     void identifyData(long at, String name) {

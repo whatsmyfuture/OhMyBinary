@@ -15,6 +15,7 @@ final class Analysis {
     volatile List<FlirtMatcher.Hit> flirtHits = List.of();
     volatile Map<Long, CppEhParser.FuncEhInfo> cppEh = Map.of();
     volatile GoRustMetadata.Report goRust = new GoRustMetadata.Report(false, null, -1, false, List.of(), List.of(), false, null, List.of(), List.of());
+    volatile DwarfReader.DwarfData dwarf = DwarfReader.EMPTY;
     final Catalog catalog = new Catalog();
     final Map<Long, List<Ref>> incoming = new ConcurrentHashMap<>(), outgoing = new ConcurrentHashMap<>();
     final Map<Long, List<Ref>> dataIncoming = new ConcurrentHashMap<>();
@@ -81,6 +82,7 @@ final class Analysis {
             flirtHits = cached.flirtHits();
             cppEh = image.format() == Image.Format.PE && image.bits() == 64 ? CppEhParser.scanAll(image, symbols, vtables) : Map.of();
             goRust = GoRustMetadata.scan(image, symbols, vtables);
+            dwarf = DwarfReader.parse(image);
             applyAutoSymbols();
             cached.incoming().forEach((k, v) -> incoming.put(k, Collections.synchronizedList(new ArrayList<>(v))));
             cached.outgoing().forEach((k, v) -> outgoing.put(k, Collections.synchronizedList(new ArrayList<>(v))));
@@ -137,6 +139,7 @@ final class Analysis {
         if (cancelled) return;
         cppEh = image.format() == Image.Format.PE && image.bits() == 64 ? CppEhParser.scanAll(image, symbols, vtables) : Map.of();
         goRust = GoRustMetadata.scan(image, symbols, vtables);
+        dwarf = DwarfReader.parse(image);
         applyAutoSymbols();
         if (onProgress != null) onProgress.run();
 
@@ -240,6 +243,24 @@ final class Analysis {
                             "MSVC C++ EH" + eh.version() + " Unwind Funclet");
                     }
                 }
+            }
+        }
+        if (dwarf != null && dwarf.cuCount() > 0) {
+            for (var e : dwarf.functions().entrySet()) {
+                symbols.applyDwarfSymbol(e.getKey(), e.getValue());
+            }
+            for (var e : dwarf.funcSignatures().entrySet()) {
+                book.signatures.putIfAbsent(e.getKey(), e.getValue());
+            }
+            for (var e : dwarf.funcLocals().entrySet()) {
+                var map = book.locals.computeIfAbsent(e.getKey(), k -> new TreeMap<>());
+                for (var le : e.getValue().entrySet()) map.putIfAbsent(le.getKey(), le.getValue());
+            }
+            for (String sd : dwarf.structDefs()) {
+                try { types.define(sd); } catch (IllegalArgumentException ignored) {}
+            }
+            for (String ed : dwarf.enumDefs()) {
+                try { types.defineEnum(ed); } catch (IllegalArgumentException ignored) {}
             }
         }
     }

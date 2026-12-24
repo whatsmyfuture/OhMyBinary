@@ -18,7 +18,7 @@ final class FunctionSsa {
         PARAM, CONST, FCONST,
         ADD, SUB, MUL, MULHI_U, MULHI_S, UDIV, SDIV, UREM, SREM,
         FADD, FSUB, FMUL, FDIV, FSQRT, FMIN, FMAX, FNEG,
-        AND, OR, XOR, NOT, NEG, BSWAP, BSR, BSF, SHL, LSHR, ASHR, ROL, ROR,
+        AND, OR, XOR, NOT, NEG, BSWAP, BSR, BSF, POPCNT, TZCNT, LZCNT, SHL, LSHR, ASHR, ROL, ROR,
         ZEXT, SEXT, TRUNC, I2F, F2I, F2F,
         EQ, NE, ULT, ULE, UGT, UGE, SLT, SLE, SGT, SGE,
         FEQ, FNE, FLT, FLE, FGT, FGE,
@@ -126,7 +126,7 @@ final class FunctionSsa {
         }
     }
 
-    private FunctionSsa(Image image, Flow flow, Symbols symbols, Map<String, String> localNames) {
+    private FunctionSsa(Image image, Flow flow, Symbols symbols, Map<String, String> localNames, boolean buildDumps) {
         this.image = image;
         this.flow = flow;
         this.symbols = symbols;
@@ -152,15 +152,15 @@ final class FunctionSsa {
         liftAllBlocks();
         this.stackHighWaterMark = computeHighWaterMark();
         this.beforeCount = countLive();
-        this.beforeDump = formatSsa();
+        this.beforeDump = buildDumps ? formatSsa() : "";
 
         promoteNonEscapedStackSlots();
         optimize();
         detectStackByteBuffers();
 
         this.afterCount = countLive();
-        this.afterDump = formatSsa();
-        this.llvmIr = emitLlvm();
+        this.afterDump = buildDumps ? formatSsa() : "";
+        this.llvmIr = buildDumps ? emitLlvm() : "";
     }
 
     static boolean isSysV64(Image image) {
@@ -364,7 +364,11 @@ final class FunctionSsa {
     }
 
     static FunctionSsa build(Image image, Flow flow, Symbols symbols, Map<String, String> localNames) {
-        return new FunctionSsa(image, flow, symbols, localNames);
+        return new FunctionSsa(image, flow, symbols, localNames, true);
+    }
+
+    static FunctionSsa buildForDecompile(Image image, Flow flow, Symbols symbols, Map<String, String> localNames) {
+        return new FunctionSsa(image, flow, symbols, localNames, false);
     }
 
     private Inst emit(int blk, long rva, Kind kind, int bits, long imm, String text, int... args) {
@@ -1587,10 +1591,18 @@ final class FunctionSsa {
             return flags;
         }
 
-        if ((m == Mnemonic.BSR || m == Mnemonic.BSF) && ins.getOpCount() == 2) {
+        if ((m == Mnemonic.BSR || m == Mnemonic.BSF || m == Mnemonic.POPCNT || m == Mnemonic.TZCNT || m == Mnemonic.LZCNT)
+                && ins.getOpCount() == 2) {
             int bits = opBits(ins, 0, 32);
             int src = liftReadOperand(bi, line, ins, 1, bits, env, entryParams, stackCache, regSpAlias, sp, fp);
-            int res = emit(bi, rva, m == Mnemonic.BSR ? Kind.BSR : Kind.BSF, bits, 0, null, src).id;
+            Kind k = switch (m) {
+                case Mnemonic.BSR -> Kind.BSR;
+                case Mnemonic.BSF -> Kind.BSF;
+                case Mnemonic.POPCNT -> Kind.POPCNT;
+                case Mnemonic.TZCNT -> Kind.TZCNT;
+                default -> Kind.LZCNT;
+            };
+            int res = emit(bi, rva, k, bits, 0, null, src).id;
             liftWriteOperand(bi, line, ins, 0, res, env, entryParams, stackCache, writtenSinceCall,
                 regSpAlias, outgoingStackArgs, outgoingStoreIds, sp, fp);
             return new FlagState(Kind.AND, src, emitConst(bi, rva, bits, 0).id, bits);
@@ -1671,7 +1683,7 @@ final class FunctionSsa {
             }
         }
 
-        // XCHG
+        // XCHG / XADD / CMPXCHG (atomic lock-prefixed & scalar exchange instructions)
         if (m == Mnemonic.XCHG && ins.getOpCount() == 2) {
             int bits = opBits(ins, 0, ptrBits);
             int a = liftReadOperand(bi, line, ins, 0, bits, env, entryParams, stackCache, regSpAlias, sp, fp);
@@ -1681,6 +1693,32 @@ final class FunctionSsa {
             liftWriteOperand(bi, line, ins, 1, a, env, entryParams, stackCache, writtenSinceCall,
                 regSpAlias, outgoingStackArgs, outgoingStoreIds, sp, fp);
             return flags;
+        }
+        if (m == Mnemonic.XADD && ins.getOpCount() == 2) {
+            int bits = opBits(ins, 0, ptrBits);
+            int oldDst = liftReadOperand(bi, line, ins, 0, bits, env, entryParams, stackCache, regSpAlias, sp, fp);
+            int src = coerceBits(bi, rva, liftReadOperand(bi, line, ins, 1, bits, env, entryParams, stackCache, regSpAlias, sp, fp), bits);
+            int sum = emit(bi, rva, Kind.ADD, bits, 0, null, oldDst, src).id;
+            liftWriteOperand(bi, line, ins, 0, sum, env, entryParams, stackCache, writtenSinceCall,
+                regSpAlias, outgoingStackArgs, outgoingStoreIds, sp, fp);
+            liftWriteOperand(bi, line, ins, 1, oldDst, env, entryParams, stackCache, writtenSinceCall,
+                regSpAlias, outgoingStackArgs, outgoingStoreIds, sp, fp);
+            return new FlagState(Kind.AND, sum, emitConst(bi, rva, bits, 0).id, bits);
+        }
+        if (m == Mnemonic.CMPXCHG && ins.getOpCount() == 2) {
+            int bits = opBits(ins, 0, ptrBits);
+            int accReg = bits == 64 ? Register.RAX : (bits == 32 ? Register.EAX : (bits == 16 ? Register.AX : Register.AL));
+            int acc = readReg(bi, rva, accReg, env, entryParams);
+            int oldDst = liftReadOperand(bi, line, ins, 0, bits, env, entryParams, stackCache, regSpAlias, sp, fp);
+            int src = coerceBits(bi, rva, liftReadOperand(bi, line, ins, 1, bits, env, entryParams, stackCache, regSpAlias, sp, fp), bits);
+            int eq = emit(bi, rva, Kind.EQ, 1, 0, null, acc, oldDst).id;
+            int nextDst = emit(bi, rva, Kind.SELECT, bits, 0, null, eq, src, oldDst).id;
+            int nextAcc = emit(bi, rva, Kind.SELECT, bits, 0, null, eq, acc, oldDst).id;
+            liftWriteOperand(bi, line, ins, 0, nextDst, env, entryParams, stackCache, writtenSinceCall,
+                regSpAlias, outgoingStackArgs, outgoingStoreIds, sp, fp);
+            writeReg(bi, rva, accReg, nextAcc, env, entryParams);
+            writtenSinceCall.add("rax");
+            return new FlagState(Kind.SUB, acc, oldDst, bits);
         }
 
         // Fallback: preserve exact assembly as an explicit ASM SSA node.
@@ -2282,6 +2320,16 @@ final class FunctionSsa {
     private int buildCondition(int bi, long rva, String branchOp, FlagState flags) {
         if (flags == null) return -1;
         if (flags.sourceOp == Kind.FSUB) {
+            if (branchOp.equals("jp") || branchOp.equals("jpe")) {
+                int na = emit(bi, rva, Kind.FNE, 1, 0, null, flags.lhs, flags.lhs).id;
+                int nb = emit(bi, rva, Kind.FNE, 1, 0, null, flags.rhs, flags.rhs).id;
+                return emit(bi, rva, Kind.OR, 1, 0, null, na, nb).id;
+            }
+            if (branchOp.equals("jnp") || branchOp.equals("jpo")) {
+                int oa = emit(bi, rva, Kind.FEQ, 1, 0, null, flags.lhs, flags.lhs).id;
+                int ob = emit(bi, rva, Kind.FEQ, 1, 0, null, flags.rhs, flags.rhs).id;
+                return emit(bi, rva, Kind.AND, 1, 0, null, oa, ob).id;
+            }
             Kind fcmp = switch (branchOp) {
                 case "je", "jz" -> Kind.FEQ;
                 case "jne", "jnz" -> Kind.FNE;
@@ -2292,6 +2340,14 @@ final class FunctionSsa {
                 default -> null;
             };
             if (fcmp != null) return emit(bi, rva, fcmp, 1, 0, null, flags.lhs, flags.rhs).id;
+        }
+        if (branchOp.equals("jp") || branchOp.equals("jpe") || branchOp.equals("jnp") || branchOp.equals("jpo")) {
+            int low = emit(bi, rva, Kind.AND, flags.bits, 0, null,
+                flags.resultId >= 0 ? flags.resultId : flags.lhs, emitConst(bi, rva, flags.bits, 0xffL).id).id;
+            int pc = emit(bi, rva, Kind.POPCNT, flags.bits, 0, null, low).id;
+            int bit0 = emit(bi, rva, Kind.AND, flags.bits, 0, null, pc, emitConst(bi, rva, flags.bits, 1L).id).id;
+            Kind cmpP = (branchOp.equals("jp") || branchOp.equals("jpe")) ? Kind.EQ : Kind.NE;
+            return emit(bi, rva, cmpP, 1, 0, null, bit0, emitConst(bi, rva, flags.bits, 0L).id).id;
         }
         Kind cmp = switch (branchOp) {
             case "je", "jz" -> Kind.EQ;
@@ -2381,6 +2437,7 @@ final class FunctionSsa {
         int folded = 0, mbaReduced = 0, xorCancelled = 0, trivialPhis = 0, opaqueBranches = 0;
         int knownIdxSplits = 0, roConcretized = 0, flagsSynthesized = 0;
         Set<Integer> egraphDone = new HashSet<>();
+        Map<Integer, Integer> mbaArgHash = new HashMap<>();
         for (int pass = 0; pass < 12; pass++) {
             int passChanges = 0;
             // 1. Trivial PHI elimination
@@ -2500,9 +2557,19 @@ final class FunctionSsa {
                     }
                 }
 
-                // MBA identity rule reduction + SiMBA truth-table solver + E-Graph equality saturation
+                // Run cheap algebraic/constant/address folds first before heavier MBA solvers
+                int simp = simplifyInst(inst);
+                syncReplace(replace);
+                if (simp >= 0 && simp != inst.id && setReplace(replace, inst.id, simp)) {
+                    inst.dead = true;
+                    folded++;
+                    passChanges++;
+                    continue;
+                }
+
+                // MBA identity rule reduction + memoized SiMBA truth-table solver + E-Graph equality saturation
                 int mba = simplifyMba(inst);
-                if (mba < 0) mba = simplifyMbaSolver(inst, egraphDone);
+                if (mba < 0) mba = simplifyMbaSolver(inst, egraphDone, mbaArgHash);
                 syncReplace(replace);
                 if (mba >= 0 && mba != inst.id && setReplace(replace, inst.id, mba)) {
                     inst.dead = true;
@@ -2520,13 +2587,6 @@ final class FunctionSsa {
                         passChanges++;
                         continue;
                     }
-                }
-                int simp = simplifyInst(inst);
-                syncReplace(replace);
-                if (simp >= 0 && simp != inst.id && setReplace(replace, inst.id, simp)) {
-                    inst.dead = true;
-                    folded++;
-                    passChanges++;
                 }
             }
             if (passChanges == 0) break;
@@ -3013,7 +3073,11 @@ final class FunctionSsa {
     }
 
     /** Fallback truth-table, Möbius Change-of-Basis, and E-Graph Equality Saturation + msynth MBA solver. */
-    private int simplifyMbaSolver(Inst inst, Set<Integer> egraphDone) {
+    private int simplifyMbaSolver(Inst inst, Set<Integer> egraphDone, Map<Integer, Integer> mbaArgHash) {
+        if (!inst.isPure() || inst.args.length == 0) return -1;
+        int argHash = Arrays.hashCode(inst.args);
+        if (Integer.valueOf(argHash).equals(mbaArgHash.get(inst.id))) return -1;
+        mbaArgHash.put(inst.id, argHash);
         var match = MbaSolver.solveSsa(all, inst.id);
         if (match == null) {
             // Escalate non-linear / polynomial / scattered-term / cast / cmov MBAs to EGraphMba (guarded against oscillation!)
@@ -3091,15 +3155,52 @@ final class FunctionSsa {
             default -> false;
         };
         if (!ok) return false;
-        // Require at least one pure child op so we don't invoke E-graph on trivial 1-op leaves
-        for (int a : inst.args) {
-            if (a >= 0 && a < all.size()) {
-                Kind ak = all.get(a).kind;
-                if (ak == Kind.ADD || ak == Kind.SUB || ak == Kind.MUL || ak == Kind.AND || ak == Kind.OR
-                        || ak == Kind.XOR || ak == Kind.NOT || ak == Kind.NEG || ak == Kind.SELECT) return true;
+        // Smart MBA gate: avoid invoking expensive E-Graph saturation on simple compiler address/index math
+        // (e.g. `base + idx * 8` or `a + 4 + 8` in Chromium), while always triggering on mixed arithmetic+bitwise,
+        // NOT/NEG-composed expressions, >= 4-op trees, or complex SELECTs.
+        boolean hasArith = false, hasBit = false, hasUnaryComp = false;
+        int pureOps = 0;
+        ArrayDeque<Integer> q = new ArrayDeque<>(12);
+        Set<Integer> seen = new HashSet<>(16);
+        q.add(inst.id);
+        seen.add(inst.id);
+        int depthCap = 12;
+        while (!q.isEmpty() && depthCap-- > 0) {
+            int id = q.removeFirst();
+            if (id < 0 || id >= all.size()) continue;
+            Inst n = all.get(id);
+            switch (n.kind) {
+                case ADD, SUB, MUL, NEG -> {
+                    hasArith = true;
+                    pureOps++;
+                    if (n.kind == Kind.NEG && n.args.length == 1 && isPureMbaOp(all.get(n.args[0]).kind)) hasUnaryComp = true;
+                }
+                case AND, OR, XOR, NOT -> {
+                    hasBit = true;
+                    pureOps++;
+                    if (n.kind == Kind.NOT && n.args.length == 1 && isPureMbaOp(all.get(n.args[0]).kind)) hasUnaryComp = true;
+                }
+                case SELECT -> {
+                    pureOps++;
+                    if (n.args.length >= 3 && (isPureMbaOp(all.get(n.args[1]).kind) || isPureMbaOp(all.get(n.args[2]).kind))) {
+                        return true;
+                    }
+                }
+                default -> { continue; }
+            }
+            if ((hasArith && hasBit) || hasUnaryComp || (hasBit && pureOps >= 4) || pureOps >= 7) return true;
+            for (int a : n.args) {
+                if (a >= 0 && a < all.size() && seen.add(a)) q.add(a);
             }
         }
         return false;
+    }
+
+    private static boolean isPureMbaOp(Kind k) {
+        return switch (k) {
+            case ADD, SUB, MUL, AND, OR, XOR, NOT, NEG, SELECT -> true;
+            default -> false;
+        };
     }
 
     private int emitEGraphExpr(int b, long rva, int w, EGraphMba.Expr e, List<Integer> leaves) {
@@ -3230,6 +3331,12 @@ final class FunctionSsa {
                     case NOT -> maskBits(~v, inst.bits);
                     case NEG -> maskBits(-v, inst.bits);
                     case BSWAP -> evalBswap(v, inst.bits);
+                    case POPCNT -> Long.bitCount(maskBits(v, inst.bits));
+                    case TZCNT -> maskBits(v, inst.bits) == 0L ? inst.bits : Long.numberOfTrailingZeros(maskBits(v, inst.bits));
+                    case LZCNT -> {
+                        long mv = maskBits(v, inst.bits);
+                        yield mv == 0L ? inst.bits : (Long.numberOfLeadingZeros(mv) - (64 - inst.bits));
+                    }
                     case ZEXT, TRUNC -> maskBits(v, inst.bits);
                     case SEXT -> maskBits(signExtend(v, x.bits), inst.bits);
                     default -> Long.MIN_VALUE;
@@ -3372,6 +3479,19 @@ final class FunctionSsa {
                     if (newOff >= -0x100000L && newOff <= 0x10000L) {
                         stackSlots.add(newOff);
                         return emit(inst.block, inst.rva, Kind.STACK_ADDR, ptrBits, newOff, Effects.slotName(newOff)).id;
+                    }
+                }
+                // Fold `GLOBAL_ADDR(g) ± CONST(c)` -> `GLOBAL_ADDR(g ± c)` (resolves image-base-relative `&loc_00000000 + 0x213e0` -> `&g_000213E0`!)
+                if ((inst.kind == Kind.ADD || inst.kind == Kind.SUB) && a.kind == Kind.GLOBAL_ADDR && inst.bits == ptrBits) {
+                    long delta = inst.kind == Kind.ADD ? b.imm : -b.imm;
+                    long newRva = a.imm + delta;
+                    if (image != null && newRva > 0 && (image.sectionAt(newRva) != null || image.at(newRva) != null)) {
+                        String rawName = symbols.name(newRva);
+                        String safe = Effects.safe(rawName);
+                        Inst g = emit(inst.block, inst.rva, Kind.GLOBAL_ADDR, ptrBits, newRva, safe);
+                        String disp = Demangler.demangle(rawName);
+                        if (disp != null && !disp.equals(safe)) g.displayText = disp;
+                        return g.id;
                     }
                 }
                 // Fold `(STACK_ADDR(s) + x) + c` -> `STACK_ADDR(s + c) + x`
@@ -4376,6 +4496,12 @@ final class FunctionSsa {
                     case NOT -> sb.append("%%v%d = xor i%d %s, -1".formatted(inst.id, inst.bits, llvmRef(inst.args[0])));
                     case NEG -> sb.append("%%v%d = sub i%d 0, %s".formatted(inst.id, inst.bits, llvmRef(inst.args[0])));
                     case BSWAP -> sb.append("%%v%d = call i%d @llvm.bswap.i%d(i%d %s)".formatted(
+                        inst.id, inst.bits, inst.bits, inst.bits, llvmRef(inst.args[0])));
+                    case POPCNT -> sb.append("%%v%d = call i%d @llvm.ctpop.i%d(i%d %s)".formatted(
+                        inst.id, inst.bits, inst.bits, inst.bits, llvmRef(inst.args[0])));
+                    case TZCNT, BSF -> sb.append("%%v%d = call i%d @llvm.cttz.i%d(i%d %s, i1 false)".formatted(
+                        inst.id, inst.bits, inst.bits, inst.bits, llvmRef(inst.args[0])));
+                    case LZCNT, BSR -> sb.append("%%v%d = call i%d @llvm.ctlz.i%d(i%d %s, i1 false)".formatted(
                         inst.id, inst.bits, inst.bits, inst.bits, llvmRef(inst.args[0])));
                     case ZEXT, SEXT, TRUNC -> sb.append("%%v%d = %s i%d %s to i%d".formatted(
                         inst.id, inst.kind.name().toLowerCase(Locale.ROOT),

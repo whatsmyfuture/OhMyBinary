@@ -13,7 +13,7 @@ import java.util.*;
  */
 final class McpServer {
     private static final String SERVER_NAME = "ohmybinary-mcp";
-    private static final String SERVER_VERSION = "2.0.1";
+    private static final String SERVER_VERSION = "2.1.0";
     private static final String PROTOCOL_VERSION = "2024-11-05";
 
     private final Analysis data;
@@ -146,7 +146,8 @@ final class McpServer {
                 var flow = data.flow(r);
                 FunctionC.Result res;
                 if (data.image.isa() == Image.Isa.ARM64) {
-                    res = Arm64Decompiler.emit(data.image, data.listing(r), data.symbols);
+                    res = Arm64Decompiler.emitNamed(data.image, data.listing(r), data.symbols,
+                        data.book.localsFor(r.start()), data.book.localTypesFor(r.start()));
                 } else {
                     res = SsaDecompiler.emit(data.image, flow, data.symbols,
                         data.book.localsFor(r.start()), data.book.localTypesFor(r.start()),
@@ -420,6 +421,22 @@ final class McpServer {
                 int bits = Math.clamp(intArg(args, "bits", 64), 8, 64);
                 yield EGraphMba.simplifyExpression(expr, bits);
             }
+            case "diff_binaries" -> {
+                String otherPath = str(args.get("other_path"));
+                if (otherPath == null || otherPath.isBlank()) throw new IllegalArgumentException("Missing other_path parameter");
+                int maxRows = Math.clamp(intArg(args, "limit", 60), 1, 500);
+                try {
+                    Analysis other = new Analysis(Image.open(Path.of(otherPath.strip())));
+                    yield BinaryDiff.compare(data, other).formatSummary(maxRows);
+                } catch (IOException ex) {
+                    throw new IllegalArgumentException("Failed to open other_path: " + ex.getMessage());
+                }
+            }
+            case "demangle_symbol" -> {
+                String sym = str(args.get("symbol"));
+                if (sym == null || sym.isBlank()) throw new IllegalArgumentException("Missing symbol parameter");
+                yield Demangler.demangle(sym.strip());
+            }
             default -> throw new IllegalArgumentException("Unknown tool: " + name);
         };
     }
@@ -503,6 +520,10 @@ final class McpServer {
                 "{\"api\":{\"type\":\"string\"}}", "api")
             + "," + toolDef("simplify_mba_egraph", "Simplify linear, nonlinear, polynomial, cast, or cmov MBA expression via pure-Java E-graph Equality Saturation + msynth oracle.",
                 "{\"expr\":{\"type\":\"string\"},\"bits\":{\"type\":\"integer\"}}", "expr")
+            + "," + toolDef("diff_binaries", "Whole-binary BinDiff/Diaphora-style function patch diff comparing the loaded binary against another PE/ELF/Mach-O file.",
+                "{\"other_path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}", "other_path")
+            + "," + toolDef("demangle_symbol", "Demangle MSVC C++ (?), Itanium C++ (_Z), or RFC-2603 Rust v0 (_R) symbols.",
+                "{\"symbol\":{\"type\":\"string\"}}", "symbol")
             + "]";
     }
 

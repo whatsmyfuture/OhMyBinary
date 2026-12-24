@@ -36,7 +36,9 @@ public final class OmbApi {
     public String architecture() { return data.image.isa().name(); }
 
     public List<Long> functions() {
-        return data.ordered.stream().filter(Image.Range::isFunction).map(Image.Range::start).toList();
+        return data.ordered.stream()
+            .filter(r -> r.isFunction() || r.origin() == Image.Origin.EXAMPLE)
+            .map(Image.Range::start).toList();
     }
 
     public String nameOf(long rva) { return data.symbols.name(rva); }
@@ -54,7 +56,8 @@ public final class OmbApi {
         var r = data.image.at(rva);
         if (r == null) throw new IllegalArgumentException("RVA outside code: 0x" + Long.toHexString(rva));
         var res = data.image.isa() == Image.Isa.ARM64
-            ? Arm64Decompiler.emit(data.image, data.listing(r), data.symbols)
+            ? Arm64Decompiler.emitNamed(data.image, data.listing(r), data.symbols,
+                data.book.localsFor(r.start()), data.book.localTypesFor(r.start()))
             : SsaDecompiler.emit(data.image, data.flow(r), data.symbols,
                 data.book.localsFor(r.start()), data.book.localTypesFor(r.start()),
                 data.book.formats, data.book.comments, data.types, data.book.signatures.get(r.start()));
@@ -91,5 +94,28 @@ public final class OmbApi {
 
     public byte[] assemblePatch(String intelAsm, long atRva, int padTo) throws IOException {
         return InlineAssembler.assemble(intelAsm, atRva, padTo).paddedBytes();
+    }
+
+    public String demangle(String mangledSymbol) {
+        return Demangler.demangle(mangledSymbol);
+    }
+
+    public String binaryDiff(Path otherBinary) throws IOException {
+        Analysis other = new Analysis(Image.open(otherBinary));
+        return BinaryDiff.compare(data, other).formatSummary(100);
+    }
+
+    public int loadFlirtPack(Path sigFile) throws IOException {
+        var matcher = new FlirtMatcher();
+        int loaded = matcher.loadFromFile(sigFile);
+        var hits = matcher.scan(data.image);
+        for (var h : hits) data.symbols.identifySoft(h.rva(), h.name(), "FLIRT: " + h.category());
+        data.flirtHits = hits;
+        return loaded;
+    }
+
+    public String runJavaScript(String javaSnippet, int timeoutSeconds) {
+        var res = ScriptRunner.runJava(data, javaSnippet, timeoutSeconds);
+        return res.ok() ? res.output() : ("ERROR: " + res.error() + "\n" + res.output());
     }
 }

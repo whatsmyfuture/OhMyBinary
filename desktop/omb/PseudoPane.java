@@ -570,8 +570,8 @@ final class PseudoPane {
             String modeTag;
             if (image != null && image.isa() == Image.Isa.ARM64) {
                 var range = image.at(entry);
-                result = Arm64Decompiler.emit(image, Listing.decode(image, range), names);
-                modeTag = "ARM64-C";
+                result = Arm64Decompiler.emitNamed(image, Listing.decode(image, range), names, locals, activeLocalTypes);
+                modeTag = "ARM64-SSA";
             } else if (ssaMode.isSelected() && image != null) {
                 result = SsaDecompiler.emit(image, flow, names, locals, activeLocalTypes, formats, comments, types, signature, activeCallSignatures);
                 modeTag = "SSA-C99";

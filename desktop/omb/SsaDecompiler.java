@@ -229,13 +229,13 @@ final class SsaDecompiler {
                                  Map<String, String> localTypes, Map<Long, String> formats,
                                  Map<Long, String> comments, Types types, String signature,
                                  Map<Long, String> callSignatures) {
-        var ssa = FunctionSsa.build(image, flow, symbols, localNames);
+        var ssa = FunctionSsa.buildForDecompile(image, flow, symbols, localNames);
         return new SsaDecompiler(image, ssa, flow, symbols, localNames, localTypes, formats, comments, types, signature, callSignatures, false).run();
     }
 
     static List<StackSlotInfo> analyzeStackFrame(Image image, Flow flow, Symbols symbols, Map<String, String> localNames,
                                                  Map<String, String> localTypes, Types types, String signature) {
-        var ssa = FunctionSsa.build(image, flow, symbols, localNames);
+        var ssa = FunctionSsa.buildForDecompile(image, flow, symbols, localNames);
         var dec = new SsaDecompiler(image, ssa, flow, symbols, localNames, localTypes, Map.of(), Map.of(), types, signature, Map.of(), false);
         dec.run();
         return dec.stackFrameLayout();
@@ -244,7 +244,7 @@ final class SsaDecompiler {
     /** Emit both UI rows AND a complete standalone C99 compilation unit for Clang differential verification. */
     static CompilableUnit emitCompilable(Image image, Flow flow, Symbols symbols, Map<String, String> localNames,
                                          Map<Long, String> formats, Map<Long, String> comments, Types types, String signature) {
-        var ssa = FunctionSsa.build(image, flow, symbols, localNames);
+        var ssa = FunctionSsa.buildForDecompile(image, flow, symbols, localNames);
         var dec = new SsaDecompiler(image, ssa, flow, symbols, localNames, Map.of(), formats, comments, types, signature, Map.of(), true);
         var ui = dec.run();
         return dec.buildCompilableUnit(ui);
@@ -1140,7 +1140,10 @@ final class SsaDecompiler {
         clean.append("static inline uint64_t rotr(uint64_t v, uint64_t s) { s &= 63; return (v >> s) | (v << ((64 - s) & 63)); }\n");
         clean.append("static inline uint64_t bswap(uint64_t v) { return __builtin_bswap64(v); }\n");
         clean.append("static inline uint64_t omb_bsr(uint64_t v) { return v ? (63u - (uint64_t)__builtin_clzll(v)) : 0u; }\n");
-        clean.append("static inline uint64_t omb_bsf(uint64_t v) { return v ? (uint64_t)__builtin_ctzll(v) : 0u; }\n\n");
+        clean.append("static inline uint64_t omb_bsf(uint64_t v) { return v ? (uint64_t)__builtin_ctzll(v) : 0u; }\n");
+        clean.append("static inline uint64_t omb_popcnt(uint64_t v) { return (uint64_t)__builtin_popcountll(v); }\n");
+        clean.append("static inline uint64_t omb_tzcnt(uint64_t v, unsigned w) { return v ? (uint64_t)__builtin_ctzll(v) : (uint64_t)w; }\n");
+        clean.append("static inline uint64_t omb_lzcnt(uint64_t v, unsigned w) { return v ? (uint64_t)(__builtin_clzll(v) - (64 - (int)w)) : (uint64_t)w; }\n\n");
 
         boolean hasAsm = ui.missing() > 0;
         List<CallSpec> callList = new ArrayList<>(externalCalls.values());
@@ -1216,6 +1219,9 @@ final class SsaDecompiler {
         harness.append("static inline uint64_t bswap(uint64_t v) { return __builtin_bswap64(v); }\n");
         harness.append("static inline uint64_t omb_bsr(uint64_t v) { return v ? (63u - (uint64_t)__builtin_clzll(v)) : 0u; }\n");
         harness.append("static inline uint64_t omb_bsf(uint64_t v) { return v ? (uint64_t)__builtin_ctzll(v) : 0u; }\n");
+        harness.append("static inline uint64_t omb_popcnt(uint64_t v) { return (uint64_t)__builtin_popcountll(v); }\n");
+        harness.append("static inline uint64_t omb_tzcnt(uint64_t v, unsigned w) { return v ? (uint64_t)__builtin_ctzll(v) : (uint64_t)w; }\n");
+        harness.append("static inline uint64_t omb_lzcnt(uint64_t v, unsigned w) { return v ? (uint64_t)(__builtin_clzll(v) - (64 - (int)w)) : (uint64_t)w; }\n");
         harness.append("static inline uint64_t omb_f32_bits(float f) { union { float f; uint32_t u; } x; x.f = f; return (uint64_t)x.u; }\n");
         harness.append("static inline uint64_t omb_f64_bits(double d) { union { double d; uint64_t u; } x; x.d = d; return x.u; }\n");
         harness.append("static inline float omb_bits_f32(uint64_t u) { union { float f; uint32_t u; } x; x.u = (uint32_t)u; return x.f; }\n");
@@ -2484,6 +2490,9 @@ final class SsaDecompiler {
             case BSWAP -> "bswap(" + expr(n.args[0], useRva, 0, depth) + ")";
             case BSR -> "omb_bsr(" + expr(n.args[0], useRva, 0, depth) + ")";
             case BSF -> "omb_bsf(" + expr(n.args[0], useRva, 0, depth) + ")";
+            case POPCNT -> "omb_popcnt(" + expr(n.args[0], useRva, 0, depth) + ")";
+            case TZCNT -> "omb_tzcnt(" + expr(n.args[0], useRva, 0, depth) + ", " + n.bits + ")";
+            case LZCNT -> "omb_lzcnt(" + expr(n.args[0], useRva, 0, depth) + ", " + n.bits + ")";
             case FSQRT -> (n.bits == 32 ? "sqrtf(" : "sqrt(") + expr(n.args[0], useRva, 0, depth) + ")";
             case FMIN -> (n.bits == 32 ? "fminf(" : "fmin(") + expr(n.args[0], useRva, 0, depth) + ", " + expr(n.args[1], useRva, 0, depth) + ")";
             case FMAX -> (n.bits == 32 ? "fmaxf(" : "fmax(") + expr(n.args[0], useRva, 0, depth) + ", " + expr(n.args[1], useRva, 0, depth) + ")";

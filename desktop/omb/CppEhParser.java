@@ -36,7 +36,8 @@ final class CppEhParser {
     private static final int UNW_FLAG_UHANDLER = 0x2;
     private static final int UNW_FLAG_CHAININFO = 0x4;
 
-    private static final int MAX_PDATA_ENTRIES = 200_000;
+    private static final int MAX_PDATA_ENTRIES = 2_500_000;
+    private static final int MAX_SCAN_PDATA_ENTRIES = 200_000;
     private static final int MAX_EH_FUNCTIONS = 50_000;
     private static final int MAX_UNWIND_STATES = 4096;
     private static final int MAX_TRY_BLOCKS = 1024;
@@ -74,7 +75,7 @@ final class CppEhParser {
 
         Map<Long, RttiScanner.VTableInfo> vtableIndex = indexVtables(vtables);
         Map<Long, FuncEhInfo> results = new LinkedHashMap<>();
-        int count = Math.min(pdata.entryCount(), MAX_PDATA_ENTRIES);
+        int count = Math.min(pdata.entryCount(), MAX_SCAN_PDATA_ENTRIES);
         for (int i = 0; i < count && results.size() < MAX_EH_FUNCTIONS; i++) {
             int off = pdata.rawOffset() + i * 12;
             if (off + 12 > data.length) break;
@@ -211,9 +212,11 @@ final class CppEhParser {
             if (a < funcRva) lo = mid + 1;
             else hi = mid - 1;
         }
-        for (int i = 0; i < pdata.entryCount(); i++) {
-            int off = pdata.rawOffset() + i * 12;
-            if (u32(buf, off) == funcRva) return u32(buf, off + 8);
+        if (pdata.entryCount() <= 8192) {
+            for (int i = 0; i < pdata.entryCount(); i++) {
+                int off = pdata.rawOffset() + i * 12;
+                if (u32(buf, off) == funcRva) return u32(buf, off + 8);
+            }
         }
         return -1;
     }

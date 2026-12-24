@@ -29,10 +29,14 @@ final class ScriptPane {
         script.setText("help");
 
         var bar = border(6);
-        bar.add(text(I18n.t("OMB Script & Emulation Console  (Ctrl+Enter 실행 · 여러 줄 배치 지원)",
-            "OMB Script & Emulation Console  (Ctrl+Enter to run · multi-line batch supported)"), BODY, muted));
+        bar.add(text(I18n.t("OMB Script, Java 25 & Python 3 Console  (Ctrl+Enter 명령 실행 · Java/Python 풀 스크립팅 지원)",
+            "OMB Script, Java 25 & Python 3 Console  (Ctrl+Enter CLI · full Java 25 & Python 3 scripting)"), BODY, muted));
         bar.add(row(
-            button(I18n.t("실행  Ctrl+Enter", "Run  Ctrl+Enter"), I18n.t("스크립트 실행", "Run script"), this::runScript),
+            button(I18n.t("명령 실행", "Run CLI"), I18n.t("OMB 배치 명령 실행 (Ctrl+Enter)", "Run OMB CLI batch commands (Ctrl+Enter)"), this::runScript),
+            button(I18n.t("Java 25 실행", "Run Java 25"), I18n.t("편집기 코드를 내장 Java 25 컴파일러로 즉시 실행 (omb/out 주입)", "Compile & execute editor code in-process with Java 25 (OmbApi omb)"), this::runJavaScript),
+            button(I18n.t("Python 3 실행", "Run Python 3"), I18n.t("로컬 Python 3 + 127.0.0.1 브리지로 실행", "Execute editor code via Python 3 + loopback bridge"), this::runPythonScript),
+            button(I18n.t("Java 예제", "Java Ex"), I18n.t("Java 25 스크립트 템플릿 삽입", "Insert Java 25 script template"), () -> script.setText(ScriptRunner.defaultJavaTemplate())),
+            button(I18n.t("Py 예제", "Py Ex"), I18n.t("Python 3 스크립트 템플릿 삽입", "Insert Python 3 script template"), () -> script.setText(ScriptRunner.defaultPythonTemplate())),
             button(I18n.t("도움말", "Help"), I18n.t("명령 목록 출력", "Show command list"), () -> executeLine("help")),
             button(I18n.t("지우기", "Clear"), I18n.t("출력 초기화", "Clear output"), () -> output.setText(""))), BorderLayout.EAST);
         pad(bar, 4, 8);
@@ -54,6 +58,54 @@ final class ScriptPane {
     void open() {
         ui.tabs.setSelectedComponent(view);
         script.requestFocusInWindow();
+    }
+
+    void runJavaScript() {
+        if (ui.data == null) { append(I18n.t("열린 바이너리가 없습니다.\n", "No binary is currently open.\n")); return; }
+        String code = script.getText();
+        append("=== [Java 25 Script] compiling & executing ===\n");
+        new SwingWorker<ScriptRunner.RunResult, Void>() {
+            @Override protected ScriptRunner.RunResult doInBackground() {
+                return ScriptRunner.runJava(ui.data, code, 20);
+            }
+            @Override protected void done() {
+                try {
+                    var res = get();
+                    if (!res.output().isEmpty()) append(res.output() + (res.output().endsWith("\n") ? "" : "\n"));
+                    if (!res.ok()) append("[Java Script ERROR] " + res.error() + "\n");
+                    else append("[Java 25 OK in " + res.elapsedMs() + " ms]\n");
+                    ui.viewRevision++;
+                    ui.filterRows();
+                    ui.pseudo.invalidate();
+                    ui.syncedPseudo.invalidate();
+                    ui.detail();
+                } catch (Exception ex) { append("[Error] " + ex.getMessage() + "\n"); }
+            }
+        }.execute();
+    }
+
+    void runPythonScript() {
+        if (ui.data == null) { append(I18n.t("열린 바이너리가 없습니다.\n", "No binary is currently open.\n")); return; }
+        String code = script.getText();
+        append("=== [Python 3 Bridge] executing ===\n");
+        new SwingWorker<ScriptRunner.RunResult, Void>() {
+            @Override protected ScriptRunner.RunResult doInBackground() {
+                return ScriptRunner.runPython(ui.data, code, 20);
+            }
+            @Override protected void done() {
+                try {
+                    var res = get();
+                    if (!res.output().isEmpty()) append(res.output() + (res.output().endsWith("\n") ? "" : "\n"));
+                    if (!res.ok()) append("[Python Bridge ERROR] " + res.error() + "\n");
+                    else append("[Python 3 OK in " + res.elapsedMs() + " ms]\n");
+                    ui.viewRevision++;
+                    ui.filterRows();
+                    ui.pseudo.invalidate();
+                    ui.syncedPseudo.invalidate();
+                    ui.detail();
+                } catch (Exception ex) { append("[Error] " + ex.getMessage() + "\n"); }
+            }
+        }.execute();
     }
 
     void runScript() {
@@ -121,6 +173,9 @@ final class ScriptPane {
                       api_sig <apiName>                 Lookup Win32/ntdll C prototype (Rolf Rolles helper)
                       stl_gen <vector|list|string|wstring|rustvec> [elemType]  Instantiate STL/Rust struct
                       egraph <expr>                     Equality Saturation E-graph + msynth MBA solver
+                      bindiff <other_binary_path>       Whole-binary patch diff against another PE/ELF/Mach-O
+                      load_flirt <pack.ombflirt|.json>  Load external FLIRT signature pack and rescan
+                      demangle <symbol>                 Demangle MSVC, Itanium C++, or Rust v0 (_R...) symbol
                     """ : """
                     명령 목록:
                       info                              PE / 섹션 / PDB / RTTI VTable 요약
@@ -166,6 +221,9 @@ final class ScriptPane {
                       api_sig <apiName>                 Win32/ntdll C API 시그니처 조회
                       stl_gen <vector|list|string|wstring|rustvec> [elemType]  STL/Rust 구조체 자동 생성
                       egraph <expr>                     E-graph Equality Saturation + msynth 비선형 MBA 해제
+                      bindiff <other_binary_path>       다른 PE/ELF/Mach-O와 전체 바이너리 패치 Diff
+                      load_flirt <pack.ombflirt|.json>  외부 FLIRT 시그니처 팩 로드 및 재스캔
+                      demangle <symbol>                 MSVC / Itanium C++ / Rust v0 (_R...) 심볼 디맹글
                     """);
                 case "info" -> {
                     var img = ui.image;
@@ -614,6 +672,33 @@ final class ScriptPane {
                 case "egraph" -> {
                     String expr = line.substring(line.indexOf(toks.getFirst()) + toks.getFirst().length()).strip();
                     buf.append("EGraph+msynth => ").append(EGraphMba.simplifyExpression(expr, 64)).append('\n');
+                }
+                case "bindiff" -> {
+                    String pathArg = line.substring(line.indexOf(toks.getFirst()) + toks.getFirst().length()).strip();
+                    if (pathArg.startsWith("\"") && pathArg.endsWith("\"") && pathArg.length() >= 2) {
+                        pathArg = pathArg.substring(1, pathArg.length() - 1);
+                    }
+                    Analysis other = new Analysis(Image.open(java.nio.file.Path.of(pathArg)));
+                    var rep = BinaryDiff.compare(ui.data, other);
+                    buf.append(rep.formatSummary(50));
+                }
+                case "load_flirt" -> {
+                    String pathArg = line.substring(line.indexOf(toks.getFirst()) + toks.getFirst().length()).strip();
+                    if (pathArg.startsWith("\"") && pathArg.endsWith("\"") && pathArg.length() >= 2) {
+                        pathArg = pathArg.substring(1, pathArg.length() - 1);
+                    }
+                    var matcher = new FlirtMatcher();
+                    int loaded = matcher.loadFromFile(java.nio.file.Path.of(pathArg));
+                    var hits = matcher.scan(ui.image);
+                    for (var h : hits) ui.data.symbols.identifySoft(h.rva(), h.name(), "FLIRT: " + h.category());
+                    ui.data.flirtHits = hits;
+                    ui.viewRevision++; ui.filterRows(); ui.detail();
+                    buf.append("Loaded %d custom FLIRT signatures (total %d) -> %d matches.\n"
+                        .formatted(loaded, matcher.signatureCount(), hits.size()));
+                }
+                case "demangle" -> {
+                    String rawSym = line.substring(line.indexOf(toks.getFirst()) + toks.getFirst().length()).strip();
+                    buf.append(Demangler.demangle(rawSym)).append('\n');
                 }
                 default -> buf.append(I18n.t("알 수 없는 명령: ", "Unknown command: ")).append(cmd).append(I18n.t(" (`help` 입력)\n", " (type `help`)\n"));
             }

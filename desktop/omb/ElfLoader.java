@@ -558,7 +558,7 @@ final class ElfLoader {
         if (start < 0 || start >= data.length) return "";
         int end = Math.min(data.length, limit > start ? limit : data.length);
         int p = start;
-        while (p < end && data[p] != 0 && p - start < 256) p++;
+        while (p < end && data[p] != 0 && p - start < 2048) p++;
         return new String(data, start, p - start, StandardCharsets.UTF_8);
     }
 

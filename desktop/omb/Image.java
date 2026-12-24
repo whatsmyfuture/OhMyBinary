@@ -194,9 +194,9 @@ record Image(String name, byte[] data, long base, long entry, String hash, List<
     }
 
     private static byte[] readBoundedBytes(Path path) throws IOException {
-        int limit = 512 * 1024 * 1024;
+        int limit = 1024 * 1024 * 1024;
         if (!Files.isRegularFile(path) || Files.size(path) > limit)
-            throw new IOException(I18n.t("512 MiB 이하의 일반 파일을 선택하세요.", "Select a regular file up to 512 MiB."));
+            throw new IOException(I18n.t("1 GiB 이하의 일반 파일을 선택하세요.", "Select a regular file up to 1 GiB."));
         try (var stream = Files.newInputStream(path)) {
             byte[] bytes = stream.readNBytes(limit + 1);
             if (bytes.length > limit) throw new IOException(I18n.t("파일 크기 제한 초과", "File exceeds maximum size limit."));
@@ -462,7 +462,7 @@ record Image(String name, byte[] data, long base, long entry, String hash, List<
             long rva = u32(b, dirBaseOff + 24), bytes = u32(b, dirBaseOff + 28);
             if (bytes > 0) {
                 if (isa == Isa.ARM64) {
-                    require(bytes % 8 == 0 && bytes <= 8L * 500_000, I18n.t("지원하지 않는 ARM64 예외 테이블 크기", "Unsupported ARM64 exception table size"));
+                    require(bytes % 8 == 0 && bytes <= 8L * 4_000_000, I18n.t("지원하지 않는 ARM64 예외 테이블 크기", "Unsupported ARM64 exception table size"));
                     var table = sections.stream().filter(s -> s.coversRaw(rva, rva + bytes)).findFirst()
                         .orElseThrow(() -> new IOException(I18n.t("잘못된 예외 테이블 주소", "Invalid exception table address")));
                     int pos = table.raw(rva);
@@ -484,7 +484,7 @@ record Image(String name, byte[] data, long base, long entry, String hash, List<
                         if (fnLen > 0 && fnLen <= 2 * 1024 * 1024) boundaries.putIfAbsent(a, a + fnLen);
                     }
                 } else {
-                    require(bytes % 12 == 0 && bytes <= 12L * 500_000, I18n.t("지원하지 않는 예외 테이블 크기", "Unsupported exception table size"));
+                    require(bytes % 12 == 0 && bytes <= 12L * 4_000_000, I18n.t("지원하지 않는 예외 테이블 크기", "Unsupported exception table size"));
                     var table = sections.stream().filter(s -> s.coversRaw(rva, rva + bytes)).findFirst()
                         .orElseThrow(() -> new IOException(I18n.t("잘못된 예외 테이블 주소", "Invalid exception table address")));
                     int pos = table.raw(rva);
@@ -506,33 +506,39 @@ record Image(String name, byte[] data, long base, long entry, String hash, List<
         seeds.addAll(peNames.tlsCallbacks);
 
         // Scan UNWIND ranges for direct call targets to catch leaf functions & IAT thunks.
-        // For PE32 (x86 32-bit, no .pdata), also seed canonical x86 function prologues (push ebp; mov ebp, esp).
+        // For huge PE32+ binaries (e.g. chrome.dll / msedge.dll / AAA games with >= 15,000 .pdata entries),
+        // skip full-.text single-threaded call-seed scan during initial load so 300MB+ files open in ~1-2s!
+        boolean hugePdata = boundaries.size() >= 15_000;
         for (var s : sections) {
             if (!s.executable() || s.mappedSize() == 0) continue;
             long secEnd = s.rva + s.mappedSize();
             if (isa == Isa.ARM64) {
-                int rawLimit = Math.min(s.rawSize(), data.length - s.rawOffset());
-                for (int off = 0; off + 4 <= rawLimit && seeds.size() < 65_536; off += 4) {
-                    int w = b.getInt(s.rawOffset() + off);
-                    if (((w >>> 26) & 0x3F) == 0x25) { // ARM64 BL
-                        long disp = (((long) (w & 0x03FFFFFF) << 38) >> 38) << 2;
-                        long tgt = s.rva + off + disp;
-                        if (tgt >= s.rva && tgt < secEnd && (tgt & 3L) == 0) seeds.add(tgt);
+                if (!hugePdata) {
+                    int rawLimit = Math.min(s.rawSize(), data.length - s.rawOffset());
+                    for (int off = 0; off + 4 <= rawLimit && seeds.size() < 65_536; off += 4) {
+                        int w = b.getInt(s.rawOffset() + off);
+                        if (((w >>> 26) & 0x3F) == 0x25) { // ARM64 BL
+                            long disp = (((long) (w & 0x03FFFFFF) << 38) >> 38) << 2;
+                            long tgt = s.rva + off + disp;
+                            if (tgt >= s.rva && tgt < secEnd && (tgt & 3L) == 0) seeds.add(tgt);
+                        }
                     }
                 }
             } else {
                 if (bits == 32) {
                     collectPrologueSeeds32(data, s, seeds);
                 }
-                for (var rec : boundaries.subMap(s.rva, true, secEnd, false).entrySet()) {
-                    long a = rec.getKey(), z = rec.getValue();
-                    if (z <= secEnd) collectCallSeeds(data, bits, base, s.raw(a), a, (int) (z - a), seeds);
+                if (!hugePdata) {
+                    for (var rec : boundaries.subMap(s.rva, true, secEnd, false).entrySet()) {
+                        long a = rec.getKey(), z = rec.getValue();
+                        if (z <= secEnd) collectCallSeeds(data, bits, base, s.raw(a), a, (int) (z - a), seeds);
+                    }
                 }
             }
         }
 
         // Build executable ranges: UNWIND first, then recursive-descent DISCOVERED functions inside gaps.
-        List<Range> ranges = new ArrayList<>();
+        List<Range> ranges = new ArrayList<>(Math.min(boundaries.size() + 1024, 2_000_000));
         for (var s : sections) {
             if (!s.executable() || s.mappedSize() == 0) continue;
             long cursor = s.rva, secEnd = s.rva + s.mappedSize();
@@ -560,11 +566,11 @@ record Image(String name, byte[] data, long base, long entry, String hash, List<
             cursor = s.rva;
             for (var r : merged.values()) {
                 if (r.start < cursor) continue;
-                gap(ranges, s, cursor, r.start);
+                if (!hugePdata || (r.start - cursor) > 32) gap(ranges, s, cursor, r.start);
                 ranges.add(r);
                 cursor = r.end();
             }
-            gap(ranges, s, cursor, secEnd);
+            if (!hugePdata || (secEnd - cursor) > 32) gap(ranges, s, cursor, secEnd);
         }
         require(!ranges.isEmpty(), I18n.t("실행 가능한 코드 섹션이 없습니다.", "No executable code section found."));
         return new Image(name, data, base, entry, digest(data), List.copyOf(ranges), bits, List.copyOf(sections), Format.PE, isa, Map.of());
@@ -627,9 +633,20 @@ record Image(String name, byte[] data, long base, long entry, String hash, List<
         int pOff = rawOffset(pdataRva, (int) Math.min(pdataBytes, Integer.MAX_VALUE));
         if (pOff < 0) return List.of();
         long unwindRva = -1;
-        for (int i = 0; i < pdataBytes; i += 12) {
-            long a = u32(b, pOff + i);
-            if (a == funcRva) { unwindRva = u32(b, pOff + i + 8); break; }
+        int entryCount = (int) (pdataBytes / 12L);
+        int lo = 0, hi = entryCount - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            long a = u32(b, pOff + mid * 12);
+            if (a == funcRva) { unwindRva = u32(b, pOff + mid * 12 + 8); break; }
+            if (a < funcRva) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        if (unwindRva <= 0 && entryCount <= 8192) {
+            for (int i = 0; i < entryCount; i++) {
+                long a = u32(b, pOff + i * 12);
+                if (a == funcRva) { unwindRva = u32(b, pOff + i * 12 + 8); break; }
+            }
         }
         if (unwindRva <= 0) return List.of();
         int uOff = rawOffset(unwindRva, 4);

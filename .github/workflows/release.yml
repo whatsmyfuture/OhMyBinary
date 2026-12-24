@@ -32,7 +32,7 @@ jobs:
       - name: Package Portable Windows App-Image
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { '2.0.1' }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { '2.1.0' }
           .\desktop.ps1 package -Destination "release\OhMyBinary-$ver"
           $zip = "release\OhMyBinary-$ver.zip"
           $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash

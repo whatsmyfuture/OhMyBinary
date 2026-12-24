@@ -61,6 +61,7 @@ public final class DesktopTest {
         CompatibilityChecks.verify(data);
         ProFeatureChecks.verify(data);
         V2FeatureChecks.main(new String[0]);
+        V21FeatureChecks.main(new String[0]);
         for (boolean dark : new boolean[]{true,false})
             SwingUtilities.invokeAndWait(() -> exercise(data,output,dark));
         check(Arrays.equals(Files.readAllBytes(file),image.data()),"Sample changed");

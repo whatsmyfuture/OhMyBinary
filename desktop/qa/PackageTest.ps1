@@ -1,4 +1,4 @@
-param([string]$Archive='release\OhMyBinary-2.0.1.zip')
+param([string]$Archive='release\OhMyBinary-2.1.0.zip')
 $ErrorActionPreference='Stop'
 $dir=Join-Path (Resolve-Path 'build') ('GUI package '+[guid]::NewGuid().ToString('N'))
 Expand-Archive -LiteralPath $Archive -DestinationPath $dir

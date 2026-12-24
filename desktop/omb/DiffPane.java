@@ -3,6 +3,8 @@ package omb;
 import java.awt.BorderLayout;
 import java.io.IOException;
 import java.util.List;
+import java.util.function.LongConsumer;
+import java.util.function.Supplier;
 import javax.swing.*;
 import static omb.Style.*;
 
@@ -17,6 +19,13 @@ final class DiffPane {
     private Listing a, b;
     private Image extImage;
     private List<Image.Range> extRanges = List.of();
+    private Supplier<Analysis> analysisSupplier = () -> null;
+    private LongConsumer onJump = rva -> {};
+
+    void bindAnalysis(Supplier<Analysis> supplier, LongConsumer jump) {
+        this.analysisSupplier = supplier != null ? supplier : () -> null;
+        this.onJump = jump != null ? jump : rva -> {};
+    }
 
     DiffPane() {
         var top = border(4);
@@ -24,6 +33,7 @@ final class DiffPane {
         extFuncs.addActionListener(e -> pickExternal());
         top.add(row(names, normalized, changed,
             button(I18n.t("외부 PE 비교...", "Compare External Binary..."), I18n.t("다른 바이너리의 함수와 현재 함수를 비교", "Compare current function against an external binary"), this::loadExternal),
+            button(I18n.t("전체 바이너리 패치 Diff...", "BinDiff Binary..."), I18n.t("두 바이너리의 전체 함수를 자동 매칭해 변경·추가·삭제된 함수 탐지 (BinDiff 스타일)", "Whole-binary patch diff matching all functions across two binaries"), this::runWholeBinaryDiff),
             extFuncs), BorderLayout.NORTH);
         pad(summary, 3, 10);
         top.add(summary);
@@ -64,6 +74,48 @@ final class DiffPane {
         } catch (IOException ex) {
             summary.setText(I18n.t("외부 파일 열기 실패: ", "Failed to open external binary: ") + ex.getMessage());
         }
+    }
+
+    private void runWholeBinaryDiff() {
+        Analysis cur = analysisSupplier.get();
+        if (cur == null) {
+            summary.setText(I18n.t("먼저 기준 바이너리를 여세요.", "Open a primary binary first."));
+            return;
+        }
+        var fc = new JFileChooser();
+        fc.setDialogTitle(I18n.t("패치 비교할 두 번째 바이너리 선택 (PE / ELF / Mach-O)", "Select Second Binary for Whole-Binary Patch Diff"));
+        if (fc.showOpenDialog(view) != JFileChooser.APPROVE_OPTION) return;
+        java.nio.file.Path otherPath = fc.getSelectedFile().toPath();
+        summary.setText(I18n.t("전체 바이너리 함수 매칭 중... ", "Running whole-binary patch diff... ") + otherPath.getFileName());
+        new SwingWorker<BinaryDiff.DiffReport, Void>() {
+            @Override protected BinaryDiff.DiffReport doInBackground() throws Exception {
+                Analysis other = new Analysis(Image.open(otherPath));
+                return BinaryDiff.compare(cur, other);
+            }
+            @Override protected void done() {
+                try {
+                    BinaryDiff.DiffReport rep = get();
+                    summary.setText("BinDiff %s vs %s — Matched %d | Modified %d | Added %d | Removed %d (%d ms)"
+                        .formatted(rep.fileA(), rep.fileB(), rep.matched(), rep.modified(), rep.added(), rep.removed(), rep.elapsedMs()));
+                    var area = new JTextArea(rep.formatSummary(200), 26, 98);
+                    area.setFont(MONO);
+                    area.setEditable(false);
+                    var jumpBtn = button(I18n.t("첫 변경 함수로 이동", "Jump to First Modified"),
+                        I18n.t("가장 많이 변경된 함수로 이동", "Jump to highest-delta modified function"), () -> {
+                            for (var m : rep.matches()) {
+                                if ("MODIFIED".equals(m.status()) && m.rvaA() >= 0) { onJump.accept(m.rvaA()); break; }
+                            }
+                        });
+                    var panel = border(6);
+                    panel.add(scroll(area), BorderLayout.CENTER);
+                    panel.add(row(jumpBtn), BorderLayout.SOUTH);
+                    JOptionPane.showMessageDialog(view, panel,
+                        "BinDiff — " + rep.fileA() + " vs " + rep.fileB(), JOptionPane.PLAIN_MESSAGE);
+                } catch (Exception ex) {
+                    summary.setText(I18n.t("BinDiff 실패: ", "BinDiff failed: ") + ex.getMessage());
+                }
+            }
+        }.execute();
     }
 
     private void pickExternal() {

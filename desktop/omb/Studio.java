@@ -8,13 +8,14 @@ import javax.swing.*;
 import static omb.Style.*;
 
 public final class Studio {
-    final JFrame frame = new JFrame("OhMyBinary 2.0.1");
+    final JFrame frame = new JFrame("OhMyBinary 2.1.0");
     final JProgressBar indexBar = new JProgressBar(0, 100);
     final Inspector inspector = new Inspector(this::go);
     final DiffPane diff = new DiffPane();
     final Recovery recovery = new Recovery(this::go);
     final JTabbedPane tabs = new JTabbedPane();
-    final JTable ranges = grid(new String[]{"Function", "RVA", "Size"}, new int[]{142, 84, 46});
+    final FunctionTableModel rangeModel = new FunctionTableModel();
+    final JTable ranges = createVirtualFunctionTable(rangeModel);
     final JTextField filter = search("Filter / address    Ctrl+G", this::filterRows);
     final JCheckBox gaps = new JCheckBox(I18n.t("미분류 코드 포함", "Include Gaps"));
     final JLabel status = text(I18n.t("파일을 열거나 이 창에 놓으세요.", "Open or drop a binary into this window."), BODY, muted);
@@ -54,6 +55,7 @@ public final class Studio {
 
     Studio() {
         travel.bind();
+        diff.bindAnalysis(() -> data, this::go);
         inspector.bindActions(this::gotoData, this::toggleFormats, this::makeSignature, this::lazyByteAction, this::applyStructOffset);
         inspector.bindCaretRva(navBar::setCurrentRva);
         graph.bindFormat(this::toggleFormats, this::makeSignature, this::lazyByteAction, this::applyStructOffset);
@@ -149,15 +151,31 @@ public final class Studio {
         fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("Windows Program Database (PDB)", "pdb"));
         if (fc.showOpenDialog(frame) != JFileChooser.APPROVE_OPTION) return;
         try {
-            var pdb = PdbReader.loadFull(fc.getSelectedFile().toPath(), image);
+            var pdb = PdbReader.loadRich(fc.getSelectedFile().toPath(), image);
             int n = data.symbols.applyPdbSymbols(pdb.symbols());
-            int structsLoaded = 0;
+            int structsLoaded = 0, enumsLoaded = 0, localsLoaded = 0;
             for (String sd : pdb.structDefs()) {
                 try {
                     var parsed = data.types.define(sd);
                     data.book.customStructs.put(parsed.name(), parsed.source());
                     structsLoaded++;
                 } catch (IllegalArgumentException ignored) {}
+            }
+            for (String ed : pdb.enumDefs()) {
+                try {
+                    var parsed = data.types.defineEnum(ed);
+                    data.book.customEnums.put(parsed.name(), parsed.source());
+                    enumsLoaded++;
+                } catch (IllegalArgumentException ignored) {}
+            }
+            for (var fe : pdb.funcLocals().entrySet()) {
+                var slotMap = data.book.locals.computeIfAbsent(fe.getKey(), k -> new java.util.TreeMap<>());
+                for (var le : fe.getValue().entrySet()) {
+                    if (!slotMap.containsKey(le.getKey())) {
+                        slotMap.put(le.getKey(), le.getValue());
+                        localsLoaded++;
+                    }
+                }
             }
             viewRevision++;
             filterRows();
@@ -166,9 +184,9 @@ public final class Studio {
             pseudo.invalidate();
             syncedPseudo.invalidate();
             detail();
-            status.setText(I18n.t("PDB 로드 완료: 심볼 %d개 · TPI 구조체 %d개 적용 (%s)",
-                "PDB loaded: %d symbols · %d TPI structs applied (%s)")
-                .formatted(n, structsLoaded, fc.getSelectedFile().getName()));
+            status.setText(I18n.t("PDB 로드 완료: 심볼 %d개 · 구조체 %d개 · Enum %d개 · 지역변수 %d개 (%s)",
+                "PDB loaded: %d symbols · %d structs · %d enums · %d locals (%s)")
+                .formatted(n, structsLoaded, enumsLoaded, localsLoaded, fc.getSelectedFile().getName()));
         } catch (java.io.IOException ex) {
             status.setText(I18n.t("PDB 로드 실패: ", "PDB load failed: ") + ex.getMessage());
         }
@@ -414,7 +432,7 @@ public final class Studio {
         search.reset();
         triage.reset();
         typesPane.refresh();
-        frame.setTitle(image.name() + " — OhMyBinary 2.0.1");
+        frame.setTitle(image.name() + " — OhMyBinary 2.1.0");
         String archTag = image.isa() == Image.Isa.ARM64 ? "ARM64" : (image.isa().name() + image.bits());
         file.setText("%s/%s · %,d B".formatted(image.format(), archTag, image.data().length));
         file.setToolTipText(image.name() + "  |  SHA-256: " + image.hash());
@@ -438,19 +456,63 @@ public final class Studio {
         } catch (NumberFormatException ex) { return -1; }
     }
 
+    private final class FunctionTableModel extends javax.swing.table.AbstractTableModel {
+        private static final long serialVersionUID = 1L;
+        private final String[] cols = {"Function", "RVA", "Size"};
+        @Override public int getRowCount() { return shown.size(); }
+        @Override public int getColumnCount() { return 3; }
+        @Override public String getColumnName(int c) { return cols[c]; }
+        @Override public boolean isCellEditable(int r, int c) { return false; }
+        @Override public Object getValueAt(int r, int c) {
+            if (r < 0 || r >= shown.size() || data == null) return "";
+            Image.Range rng = shown.get(r);
+            return switch (c) {
+                case 0 -> data.symbols.name(rng.start());
+                case 1 -> "%08X".formatted(rng.start());
+                default -> rng.size();
+            };
+        }
+    }
+
+    private static JTable createVirtualFunctionTable(javax.swing.table.AbstractTableModel model) {
+        JTable t = grid(new String[]{"Function", "RVA", "Size"}, new int[]{142, 84, 46});
+        t.setAutoCreateColumnsFromModel(false);
+        t.setModel(model);
+        return t;
+    }
+
     void filterRows() {
         if (image == null) return;
         String term = filter.getText().strip().toLowerCase(Locale.ROOT);
-        long addr = address();
-        shown = data.ordered.stream().filter(r -> (gaps.isSelected() || r.origin() != Image.Origin.GAP) &&
-            (data.symbols.name(r.start()).toLowerCase(Locale.ROOT).contains(term) ||
-            r.label().toLowerCase(Locale.ROOT).contains(term) || r.contains(addr))).toList();
+        boolean includeGaps = gaps.isSelected();
+        if (term.isEmpty()) {
+            if (includeGaps) {
+                shown = data.ordered;
+            } else {
+                List<Image.Range> out = new java.util.ArrayList<>(data.ordered.size());
+                for (var r : data.ordered) {
+                    if (r.origin() != Image.Origin.GAP) out.add(r);
+                }
+                shown = out;
+            }
+        } else {
+            long addr = address();
+            shown = data.ordered.stream().filter(r -> (includeGaps || r.origin() != Image.Origin.GAP) &&
+                (data.symbols.name(r.start()).toLowerCase(Locale.ROOT).contains(term) ||
+                r.label().toLowerCase(Locale.ROOT).contains(term) || r.contains(addr))).toList();
+        }
         total.setText("Functions  (" + shown.size() + ")");
         updating = true;
-        fill(ranges, shown.stream().map(r -> new Object[]{data.symbols.name(r.start()),
-            "%08X".formatted(r.start()), r.size()}).toArray(Object[][]::new));
-        if (current != null) focus(ranges, shown.indexOf(current.range()));
+        rangeModel.fireTableDataChanged();
+        if (current != null) focus(ranges, indexInShown(current.range()));
         updating = false;
+    }
+
+    private int indexInShown(Image.Range target) {
+        if (target == null) return -1;
+        int sel = ranges.getSelectedRow();
+        if (sel >= 0 && sel < shown.size() && shown.get(sel).equals(target)) return sel;
+        return shown.indexOf(target);
     }
 
     void go(long rva) { travel.go(rva, 0); }
@@ -793,7 +855,7 @@ public final class Studio {
         if (remember) travel.remember();
         current = data.listing(range);
         updating = true;
-        focus(ranges, shown.indexOf(range));
+        focus(ranges, indexInShown(range));
         updating = false;
         flow = data.flow(range);
         navBar.setCurrentRva(range.start());

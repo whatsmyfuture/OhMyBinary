@@ -61,7 +61,6 @@ final class Triage {
 
     static MetricsReport analyzeMetrics(Analysis data) {
         Image image = data.image;
-        List<FuncMetric> metrics = new ArrayList<>();
         Map<Long, Set<Long>> uniqueCallerMap = new HashMap<>();
         for (var e : data.incoming.entrySet()) {
             Set<Long> callers = new HashSet<>();
@@ -74,15 +73,17 @@ final class Triage {
             if (!callers.isEmpty()) uniqueCallerMap.put(e.getKey(), callers);
         }
 
-        int analyzed = 0;
+        List<Image.Range> candidates = new ArrayList<>();
         for (var r : data.ordered) {
             if (!r.isFunction() || r.origin() == Image.Origin.EXAMPLE) continue;
-            if (r.size() > 131072 || analyzed >= 2000) continue;
-            analyzed++;
-            var listing = data.listing(r);
+            if (r.size() > 131072 || candidates.size() >= 2000) continue;
+            candidates.add(r);
+        }
+        List<FuncMetric> metrics = candidates.parallelStream().map(r -> {
+            var listing = Listing.decode(image, r);
             var rows = listing.rows();
-            if (rows.isEmpty()) continue;
-            var flow = data.flow(r);
+            if (rows.isEmpty()) return null;
+            var flow = Flow.build(listing, image);
             int blocks = flow.blocks().size();
             int cc = flow.cyclomaticComplexity();
             double avgInsn = flow.avgInsnsPerBlock();
@@ -91,9 +92,9 @@ final class Triage {
             double uncommon = uncommon3GramScore(rows, image.isa());
             int uCallers = uniqueCallerMap.getOrDefault(r.start(), Set.of()).size();
             String exitOp = rows.getLast().op();
-            metrics.add(new FuncMetric(r.start(), data.symbols.name(r.start()), blocks, rows.size(),
-                cc, avgInsn, flat, overlap, uncommon, uCallers, exitOp));
-        }
+            return new FuncMetric(r.start(), data.symbols.name(r.start()), blocks, rows.size(),
+                cc, avgInsn, flat, overlap, uncommon, uCallers, exitOp);
+        }).filter(Objects::nonNull).toList();
 
         int topK = Math.max(1, (int) Math.ceil(metrics.size() * 0.10));
         int cap = Math.min(topK, 25);
@@ -267,8 +268,10 @@ final class Triage {
         }
 
         long unwindCount = image.ranges().stream().filter(r -> r.origin() == Image.Origin.UNWIND).count();
+        Map<Long, Double> secEntropy = new HashMap<>();
         for (var sec : image.sections()) {
             double ent = sec.entropy(bytes);
+            secEntropy.put(sec.rva(), ent);
             if (sec.rawSize() == 0 && sec.virtualSize() >= 4096
                     && (sec.name().equalsIgnoreCase(".text") || sec.name().equalsIgnoreCase(".rdata") || sec.name().equalsIgnoreCase(".pdata"))) {
                 out.add(new Finding(sec.rva(), "Protector", "Virtual-Only Packed Section (" + sec.name() + ")",
@@ -303,24 +306,30 @@ final class Triage {
             }
         }
 
-        // 2. FindCrypt & Hash / Obfuscator / Crypter constant signatures across all sections
+        // 2. FindCrypt & Hash / Obfuscator / Crypter constant signatures across all sections (parallelized & bounded)
+        record SecSigJob(Image.SectionInfo sec, int base, int len, ByteSig sig) {}
+        List<SecSigJob> sigJobs = new ArrayList<>();
         for (var sec : image.sections()) {
             int base = sec.rawOffset();
-            int len = Math.min(sec.rawSize(), bytes.length - base);
+            int len = Math.min(Math.min(sec.rawSize(), 32 * 1024 * 1024), bytes.length - base);
             if (len < 4) continue;
-            for (var sig : SIGNATURES) {
-                int found = indexOf(bytes, base, len, sig.bytes);
-                int hits = 0;
-                while (found >= 0 && hits < 8) {
-                    long rva = sec.rva() + (found - base);
-                    out.add(new Finding(rva, sig.category, sig.name,
-                        sec.name() + " +0x" + Long.toHexString(found - base) + " (" + sig.bytes.length + "B)",
-                        sec.executable()));
-                    hits++;
-                    found = indexOf(bytes, found + sig.bytes.length, base + len - (found + sig.bytes.length), sig.bytes);
-                }
-            }
+            for (var sig : SIGNATURES) sigJobs.add(new SecSigJob(sec, base, len, sig));
         }
+        List<Finding> cryptoFindings = sigJobs.parallelStream().flatMap(job -> {
+            List<Finding> local = new ArrayList<>();
+            int found = indexOf(bytes, job.base, job.len, job.sig.bytes);
+            int hits = 0;
+            while (found >= 0 && hits < 8) {
+                long rva = job.sec.rva() + (found - job.base);
+                local.add(new Finding(rva, job.sig.category, job.sig.name,
+                    job.sec.name() + " +0x" + Long.toHexString(found - job.base) + " (" + job.sig.bytes.length + "B)",
+                    job.sec.executable()));
+                hits++;
+                found = indexOf(bytes, found + job.sig.bytes.length, job.base + job.len - (found + job.sig.bytes.length), job.sig.bytes);
+            }
+            return local.stream();
+        }).toList();
+        out.addAll(cryptoFindings);
 
         // 3. Obfuscation & Anti-Analysis / Anti-Emulation / Anti-Cheat instruction scan
         int cdThunks = 0, callInt3 = 0, lahfStubs = 0, vmpEntries = 0, pushRetObf = 0, cetShadowOps = 0;
@@ -331,16 +340,23 @@ final class Triage {
         long firstVmpHandler = -1, firstPushRet = -1, firstCet = -1, firstSmsw = -1, firstX87Bcd = -1, firstOverlap = -1;
         long firstRdtscCpuid = -1, firstHvInsn = -1, firstDescTable = -1, firstRetSpoof = -1, firstHwidIoctl = -1, firstFprem = -1;
 
+        List<Image.Range> triageFuncs = new ArrayList<>();
         for (var r : data.ordered) {
             if (r.origin() == Image.Origin.GAP || r.origin() == Image.Origin.EXAMPLE) continue;
             if (r.size() == 16 && r.offset() + 16 <= bytes.length && matchCodeDefenderThunk(bytes, r.offset())) {
                 if (firstCdThunk < 0) firstCdThunk = r.start();
                 cdThunks++;
             }
-            if (r.size() > 65536) continue;
-            var listing = data.listing(r);
+            if (r.size() > 65536 || triageFuncs.size() >= 4000) continue;
+            triageFuncs.add(r);
+        }
+        List<List<Listing.Line>> decodedRows = triageFuncs.parallelStream()
+            .map(r -> Listing.decode(image, r).rows())
+            .toList();
+        for (int fi = 0; fi < triageFuncs.size(); fi++) {
+            var r = triageFuncs.get(fi);
             int xmmOps = 0, indirectJumps = 0, hasLahf = 0;
-            var rows = listing.rows();
+            var rows = decodedRows.get(fi);
             for (int i = 0; i < rows.size(); i++) {
                 var l = rows.get(i);
                 String op = l.op();
@@ -407,7 +423,8 @@ final class Triage {
                             || imp.contains("_Xout_of_range") || imp.contains("stack_chk")))
                         || tgtName.contains("gsfailure") || tgtName.contains("Throw") || tgtName.contains("abort");
                     var callSec = image.sectionAt(l.rva());
-                    boolean inStdText = callSec != null && callSec.name().equalsIgnoreCase(".text") && callSec.entropy(bytes) < 6.8;
+                    boolean inStdText = callSec != null && callSec.name().equalsIgnoreCase(".text")
+                        && secEntropy.getOrDefault(callSec.rva(), 0.0) < 6.8;
                     boolean localTarget = l.target() != -1 && image.at(l.target()) != null;
                     boolean targetPopsRet = false;
                     if (localTarget) {

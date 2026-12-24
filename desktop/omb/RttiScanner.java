@@ -24,7 +24,7 @@ final class RttiScanner {
         Map<Long, String> colToClass = new LinkedHashMap<>();
         for (var sec : image.sections()) {
             if (sec.executable() || !sec.readable() || sec.rawSize() < 24) continue;
-            int limit = Math.min(sec.rawSize(), 16 * 1024 * 1024);
+            int limit = Math.min(sec.rawSize(), 64 * 1024 * 1024);
             for (int off = 0; off + 24 <= limit; off += 4) {
                 int fp = sec.rawOffset() + off;
                 if (fp + 24 > data.length) break;
@@ -47,7 +47,7 @@ final class RttiScanner {
         List<VTableInfo> out = new ArrayList<>();
         for (var sec : image.sections()) {
             if (sec.executable() || !sec.readable() || sec.rawSize() < 16) continue;
-            int limit = Math.min(sec.rawSize(), 16 * 1024 * 1024);
+            int limit = Math.min(sec.rawSize(), 64 * 1024 * 1024);
             for (int off = 0; off + 16 <= limit; off += 8) {
                 int fp = sec.rawOffset() + off;
                 if (fp + 16 > data.length) break;
@@ -82,7 +82,7 @@ final class RttiScanner {
         Map<Long, String> colToClass = new LinkedHashMap<>();
         for (var sec : image.sections()) {
             if (sec.executable() || !sec.readable() || sec.rawSize() < 20) continue;
-            int limit = Math.min(sec.rawSize(), 16 * 1024 * 1024);
+            int limit = Math.min(sec.rawSize(), 64 * 1024 * 1024);
             for (int off = 0; off + 20 <= limit; off += 4) {
                 int fp = sec.rawOffset() + off;
                 if (fp + 20 > data.length) break;
@@ -100,7 +100,7 @@ final class RttiScanner {
         List<VTableInfo> out = new ArrayList<>();
         for (var sec : image.sections()) {
             if (sec.executable() || !sec.readable() || sec.rawSize() < 8) continue;
-            int limit = Math.min(sec.rawSize(), 16 * 1024 * 1024);
+            int limit = Math.min(sec.rawSize(), 64 * 1024 * 1024);
             for (int off = 0; off + 8 <= limit; off += 4) {
                 int fp = sec.rawOffset() + off;
                 if (fp + 8 > data.length) break;

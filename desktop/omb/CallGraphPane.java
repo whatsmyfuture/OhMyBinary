@@ -35,7 +35,7 @@ final class CallGraphPane {
 
         // Column 0: Direct Callers (up to 16)
         List<Long> callers = new ArrayList<>();
-        for (var ref : data.incoming.getOrDefault(rootRva, List.of())) {
+        for (var ref : data.incomingRefs(rootRva)) {
             if (!ref.kind().equals("call") && !ref.kind().equals("addr") && !ref.kind().equals("ptr")) continue;
             var srcRange = data.image.at(ref.from());
             long callerRva = srcRange != null ? srcRange.start() : ref.from();
@@ -54,7 +54,7 @@ final class CallGraphPane {
 
         // Column 2: Direct Callees (up to 18)
         List<Long> callees = new ArrayList<>();
-        for (var ref : data.outgoing.getOrDefault(rootRva, List.of())) {
+        for (var ref : data.outgoingRefs(rootRva)) {
             if (!ref.kind().equals("call")) continue;
             if (!callees.contains(ref.to())) {
                 callees.add(ref.to());
@@ -69,7 +69,7 @@ final class CallGraphPane {
             edges.add(new Edge(centerIdx, ei));
             // Column 3: 2nd-level Callees (up to 4 per direct callee, total cap 20)
             int subCount = 0;
-            for (var sref : data.outgoing.getOrDefault(ce, List.of())) {
+            for (var sref : data.outgoingRefs(ce)) {
                 if (!sref.kind().equals("call") || idxMap.size() >= 48) continue;
                 int si = idxMap.computeIfAbsent(sref.to(), r -> {
                     nodes.add(new Node(r, data.symbols.name(r), 3, new Rectangle()));

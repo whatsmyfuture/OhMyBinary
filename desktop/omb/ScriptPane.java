@@ -175,6 +175,10 @@ final class ScriptPane {
                       egraph <expr>                     Equality Saturation E-graph + msynth MBA solver
                       bindiff <other_binary_path>       Whole-binary patch diff against another PE/ELF/Mach-O
                       load_flirt <pack.ombflirt|.json>  Load external FLIRT signature pack and rescan
+                      gen_flirt <lib|obj|a|dir> <out>   Generate .ombflirt pack from COFF .lib/.obj or ELF .a/.o
+                      gen_til <hdr|dir|pdb> <out>       Generate .ombtil Type Library from .h/.hpp dir or .pdb
+                      load_til_file <pack.ombtil>       Load external .ombtil Type Library & API prototypes
+                      disk_xrefs                        Show exhaustive .ombx disk XREF store stats
                       demangle <symbol>                 Demangle MSVC, Itanium C++, or Rust v0 (_R...) symbol
                     """ : """
                     명령 목록:
@@ -223,6 +227,10 @@ final class ScriptPane {
                       egraph <expr>                     E-graph Equality Saturation + msynth 비선형 MBA 해제
                       bindiff <other_binary_path>       다른 PE/ELF/Mach-O와 전체 바이너리 패치 Diff
                       load_flirt <pack.ombflirt|.json>  외부 FLIRT 시그니처 팩 로드 및 재스캔
+                      gen_flirt <lib|obj|a|dir> <out>   .lib/.obj/.a/.o에서 .ombflirt 시그니처 팩 자동 생성
+                      gen_til <hdr|dir|pdb> <out>       .h 폴더 또는 .pdb에서 .ombtil 타입 라이브러리 생성
+                      load_til_file <pack.ombtil>       외부 .ombtil 타입 라이브러리 및 API 로드
+                      disk_xrefs                        디스크 기반 전수 XREF(.ombx) 상태 조회
                       demangle <symbol>                 MSVC / Itanium C++ / Rust v0 (_R...) 심볼 디맹글
                     """);
                 case "info" -> {
@@ -265,8 +273,8 @@ final class ScriptPane {
                 }
                 case "xrefs" -> {
                     long rva = parseRva(toks.get(1));
-                    var in = ui.data.incoming.getOrDefault(rva, ui.data.dataIncoming.getOrDefault(rva, List.of()));
-                    var out = ui.data.outgoing.getOrDefault(rva, List.of());
+                    var in = ui.data.incomingOrDataRefs(rva);
+                    var out = ui.data.outgoingRefs(rva);
                     buf.append("Incoming (%d):\n".formatted(in.size()));
                     for (var ref : in) buf.append("  <- %08X  %-5s  %s\n".formatted(ref.from(), ref.kind(), ui.data.describe(ref.from())));
                     buf.append("Outgoing (%d):\n".formatted(out.size()));
@@ -602,7 +610,7 @@ final class ScriptPane {
                         ? Integer.parseInt(toks.get(2).replaceFirst("^0[xX]", ""), 16) & 0xff : -1;
                     Set<Long> alreadyDecrypted = new HashSet<>(); // Blazytko dedup Set preventing double-decryption!
                     Set<Long> callers = new LinkedHashSet<>();
-                    for (var ref : ui.data.incoming.getOrDefault(tgt, List.of())) {
+                    for (var ref : ui.data.incomingRefs(tgt)) {
                         if ("call".equals(ref.kind())) {
                             var sr = ui.image.at(ref.from());
                             if (sr != null) callers.add(sr.start());
@@ -700,6 +708,46 @@ final class ScriptPane {
                     String rawSym = line.substring(line.indexOf(toks.getFirst()) + toks.getFirst().length()).strip();
                     buf.append(Demangler.demangle(rawSym)).append('\n');
                 }
+                case "gen_flirt" -> {
+                    if (toks.size() < 3) throw new IllegalArgumentException("Usage: gen_flirt <lib|obj|a|dir> <out.ombflirt>");
+                    var src = java.nio.file.Path.of(unquote(toks.get(1)));
+                    var dst = java.nio.file.Path.of(unquote(toks.get(2)));
+                    var res = LibPackGenerator.generateFlirtFromPath(src, dst);
+                    buf.append("Generated FLIRT pack: %d sigs (%d objs, %d skipped, %d dedup/collisions) -> %s\n"
+                        .formatted(res.signaturesGenerated(), res.objectsParsed(), res.skippedShort(), res.duplicatesDropped(), res.outputFile()));
+                }
+                case "gen_til" -> {
+                    if (toks.size() < 3) throw new IllegalArgumentException("Usage: gen_til <header|dir|pdb> <out.ombtil>");
+                    var src = java.nio.file.Path.of(unquote(toks.get(1)));
+                    var dst = java.nio.file.Path.of(unquote(toks.get(2)));
+                    var res = src.toString().toLowerCase(Locale.ROOT).endsWith(".pdb")
+                        ? LibPackGenerator.generateTilFromPdb(src, dst)
+                        : LibPackGenerator.generateTilFromHeaders(src, dst);
+                    buf.append("Generated .ombtil: %d structs, %d enums, %d typedefs, %d APIs -> %s\n"
+                        .formatted(res.structs(), res.enums(), res.typedefs(), res.apiPrototypes(), res.outputFile()));
+                }
+                case "load_til_file" -> {
+                    if (toks.size() < 2) throw new IllegalArgumentException("Usage: load_til_file <pack.ombtil>");
+                    var p = java.nio.file.Path.of(unquote(toks.get(1)));
+                    var res = LibPackGenerator.loadTilFile(p, ui.data.types);
+                    var apis = LibPackGenerator.loadTilApis(p);
+                    Types.registerApiPrototypes(apis);
+                    ui.typesPane.refresh();
+                    ui.viewRevision++; ui.pseudo.invalidate(); ui.detail();
+                    buf.append("Loaded .ombtil: %d structs, %d enums, %d typedefs, %d APIs\n"
+                        .formatted(res.structs(), res.enums(), res.typedefs(), apis.size()));
+                }
+                case "disk_xrefs" -> {
+                    if (ui.data.isDiskBackedXrefs()) {
+                        var s = ui.data.diskXrefs;
+                        buf.append("DiskXrefStore (.ombx): %,d total XREFs (in=%,d, out=%,d, data=%,d) | file=%,d B | funcs=%d | complete=%s\n"
+                            .formatted(s.totalXrefs(), s.incomingTotal(), s.outgoingTotal(), s.dataIncomingTotal(),
+                                s.fileBytes(), s.functionsScanned(), s.isComplete()));
+                    } else {
+                        buf.append("In-memory XREFs: %,d total (partial=%s). Large binaries (>= 15k funcs or > 32 MB code) auto-use exhaustive .ombx disk store.\n"
+                            .formatted(ui.data.xrefCount(), ui.data.partial));
+                    }
+                }
                 default -> buf.append(I18n.t("알 수 없는 명령: ", "Unknown command: ")).append(cmd).append(I18n.t(" (`help` 입력)\n", " (type `help`)\n"));
             }
         } catch (Exception ex) {
@@ -708,6 +756,11 @@ final class ScriptPane {
         String res = buf.toString();
         append(res);
         return res;
+    }
+
+    private static String unquote(String s) {
+        if (s != null && s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) return s.substring(1, s.length() - 1);
+        return s;
     }
 
     private long parseRva(String tok) {

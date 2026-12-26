@@ -21,24 +21,102 @@ final class AbiAnalyzer {
 
     record AbiInfo(int regArgs, int stackArgs, boolean returnsRax, boolean returnsRdx,
                    RetKind retKind, boolean[] xmmArgSlots, boolean[] xmmArgIsDouble, int argRegMask,
-                   List<String> customRegArgs, boolean known) {
+                   List<String> customRegArgs, boolean known, List<String> customRetRegs) {
+        AbiInfo {
+            customRegArgs = customRegArgs == null ? List.of() : List.copyOf(customRegArgs);
+            customRetRegs = customRetRegs == null ? List.of() : List.copyOf(customRetRegs);
+        }
         AbiInfo(int regArgs, int stackArgs, boolean returnsRax, boolean returnsRdx, boolean known) {
             this(regArgs, stackArgs, returnsRax, returnsRdx,
                 returnsRdx ? RetKind.PAIR_128 : (returnsRax ? RetKind.INT64 : RetKind.VOID),
-                new boolean[8], new boolean[8], regArgs > 0 ? ((1 << Math.min(6, regArgs)) - 1) : 0, List.of(), known);
+                new boolean[8], new boolean[8], regArgs > 0 ? ((1 << Math.min(6, regArgs)) - 1) : 0, List.of(), known, List.of());
         }
         AbiInfo(int regArgs, int stackArgs, boolean returnsRax, boolean returnsRdx,
                 RetKind retKind, boolean[] xmmArgSlots, boolean[] xmmArgIsDouble, boolean known) {
             this(regArgs, stackArgs, returnsRax, returnsRdx, retKind, xmmArgSlots, xmmArgIsDouble,
-                regArgs > 0 ? ((1 << Math.min(6, regArgs)) - 1) : 0, List.of(), known);
+                regArgs > 0 ? ((1 << Math.min(6, regArgs)) - 1) : 0, List.of(), known, List.of());
         }
         AbiInfo(int regArgs, int stackArgs, boolean returnsRax, boolean returnsRdx,
                 RetKind retKind, boolean[] xmmArgSlots, boolean[] xmmArgIsDouble, int argRegMask, boolean known) {
-            this(regArgs, stackArgs, returnsRax, returnsRdx, retKind, xmmArgSlots, xmmArgIsDouble, argRegMask, List.of(), known);
+            this(regArgs, stackArgs, returnsRax, returnsRdx, retKind, xmmArgSlots, xmmArgIsDouble, argRegMask, List.of(), known, List.of());
+        }
+        AbiInfo(int regArgs, int stackArgs, boolean returnsRax, boolean returnsRdx,
+                RetKind retKind, boolean[] xmmArgSlots, boolean[] xmmArgIsDouble, int argRegMask,
+                List<String> customRegArgs, boolean known) {
+            this(regArgs, stackArgs, returnsRax, returnsRdx, retKind, xmmArgSlots, xmmArgIsDouble, argRegMask, customRegArgs, known, List.of());
         }
         int totalArgs() { return regArgs + stackArgs; }
         boolean isVoid() { return retKind == RetKind.VOID; }
         boolean returnsXmm() { return retKind == RetKind.FLOAT32 || retKind == RetKind.FLOAT64; }
+
+        /** True if this function uses non-standard register args, non-standard return regs, or sparse ABI register slots. */
+        boolean isUsercall() {
+            if (!customRegArgs.isEmpty() || !customRetRegs.isEmpty()) return true;
+            return argRegMask != 0 && (argRegMask & (argRegMask + 1)) != 0;
+        }
+
+        /**
+         * Format Hex-Rays-style `__usercall` prototype with explicit `@<reg>` / `@<hi:lo>` register annotations.
+         * Example: `uint64_t __usercall sub_00401000@<rax>(uint64_t a1@<rsi>, uint64_t a2@<rbx>)`
+         */
+        String formatUsercallPrototype(String fnName, int ptrBits, boolean sysV64) {
+            String name = (fnName == null || fnName.isBlank()) ? "sub_0" : fnName;
+            String intTy = ptrBits == 32 ? "uint32_t" : "uint64_t";
+            String retType;
+            String retLoc;
+            if (!customRetRegs.isEmpty()) {
+                if (customRetRegs.size() >= 2) {
+                    retType = ptrBits == 32 ? "uint64_t" : "__int128";
+                    retLoc = "@<" + String.join(":", customRetRegs) + ">";
+                } else {
+                    retType = intTy;
+                    retLoc = "@<" + customRetRegs.getFirst() + ">";
+                }
+            } else {
+                switch (retKind) {
+                    case VOID -> { retType = "void"; retLoc = ""; }
+                    case INT8 -> { retType = "uint8_t"; retLoc = "@<al>"; }
+                    case INT64 -> { retType = intTy; retLoc = ptrBits == 32 ? "@<eax>" : "@<rax>"; }
+                    case PAIR_128 -> {
+                        retType = ptrBits == 32 ? "uint64_t" : "__int128";
+                        retLoc = ptrBits == 32 ? "@<edx:eax>" : "@<rdx:rax>";
+                    }
+                    case FLOAT32 -> { retType = "float"; retLoc = "@<xmm0>"; }
+                    case FLOAT64 -> { retType = "double"; retLoc = "@<xmm0>"; }
+                    default -> { retType = intTy; retLoc = ptrBits == 32 ? "@<eax>" : "@<rax>"; }
+                }
+            }
+
+            List<String> params = new ArrayList<>();
+            Set<String> emittedRegs = new HashSet<>();
+            int argIdx = 0;
+            String[] stdRegs = ptrBits == 32
+                ? new String[]{"ecx", "edx"}
+                : (sysV64 ? new String[]{"rdi", "rsi", "rdx", "rcx", "r8", "r9"} : new String[]{"rcx", "rdx", "r8", "r9"});
+            for (int k = 0; k < stdRegs.length; k++) {
+                if ((argRegMask & (1 << k)) == 0) continue;
+                argIdx++;
+                boolean useXmm = ptrBits != 32 && xmmArgSlots != null && k < xmmArgSlots.length && xmmArgSlots[k];
+                if (useXmm) {
+                    String ft = (xmmArgIsDouble != null && k < xmmArgIsDouble.length && xmmArgIsDouble[k]) ? "double" : "float";
+                    params.add(ft + " a" + argIdx + "@<xmm" + k + ">");
+                    emittedRegs.add("xmm" + k);
+                } else {
+                    params.add(intTy + " a" + argIdx + "@<" + stdRegs[k] + ">");
+                    emittedRegs.add(stdRegs[k]);
+                }
+            }
+            for (String cr : customRegArgs) {
+                if (cr == null || cr.isBlank() || !emittedRegs.add(cr)) continue;
+                argIdx++;
+                params.add(intTy + " a" + argIdx + "@<" + cr + ">");
+            }
+            for (int s = 0; s < stackArgs; s++) {
+                argIdx++;
+                params.add(intTy + " a" + argIdx);
+            }
+            return retType + " __usercall " + name + retLoc + "(" + String.join(", ", params) + ")";
+        }
     }
 
     record ImportProto(AbiInfo abi, String retType, String[] paramTypes, String[] paramEnums, int variadicFmtIdx) {
@@ -645,9 +723,15 @@ final class AbiAnalyzer {
         int maxXmmSlots = xRegs.length;
 
         Set<String> savedPrologue = detectPrologueSavedGprs(blocks, sysV64);
-        Set<Long> savedSlotRvas = detectSavedXmmPrologueRvas(blocks, sysV64);
+        Set<Long> prologuePushRvas = detectProloguePushRvas(blocks, sysV64);
+        Set<String> savedMemRegs = new HashSet<>();
+        Set<Long> savedSlotRvas = detectSavedXmmPrologueRvas(blocks, sysV64, savedMemRegs);
+        Set<String> allSavedPrologue = new HashSet<>(savedPrologue);
+        allSavedPrologue.addAll(savedMemRegs);
 
         Set<String> written = new HashSet<>();
+        Set<String> written8 = new HashSet<>();
+        Set<String> written16 = new HashSet<>();
         Set<String> readBeforeWrite = new HashSet<>();
         Set<String> customReadBeforeWrite = new LinkedHashSet<>();
         boolean[] xmmArg = new boolean[8];
@@ -661,7 +745,8 @@ final class AbiAnalyzer {
             Instruction ins = line.insn();
             if (ins == null) continue;
             int m = ins.getMnemonic();
-            if (m == Mnemonic.ENDBR64 || m == Mnemonic.ENDBR32 || savedSlotRvas.contains(line.rva())) {
+            if (m == Mnemonic.ENDBR64 || m == Mnemonic.ENDBR32 || savedSlotRvas.contains(line.rva())
+                    || prologuePushRvas.contains(line.rva())) {
                 fp = Effects.advanceFp(sp, fp, line);
                 sp = Effects.advance(sp, line);
                 continue;
@@ -672,7 +757,7 @@ final class AbiAnalyzer {
                 sp = Effects.advance(sp, line);
                 continue;
             }
-            scanOperandReads(ins, written, readBeforeWrite, customReadBeforeWrite, savedPrologue, xmmArg, xmmDouble, sysV64);
+            scanOperandReads(ins, written, written8, written16, readBeforeWrite, customReadBeforeWrite, allSavedPrologue, xmmArg, xmmDouble, sysV64);
             maxStackArg = Math.max(maxStackArg, scanStackArg(ins, sp, fp, sysV64));
 
             if (line.call()) {
@@ -691,7 +776,7 @@ final class AbiAnalyzer {
                             }
                         }
                         for (String cr : sub.customRegArgs) {
-                            if (!written.contains(cr) && !savedPrologue.contains(cr)) customReadBeforeWrite.add(cr);
+                            if (!written.contains(cr) && !allSavedPrologue.contains(cr)) customReadBeforeWrite.add(cr);
                         }
                     }
                 }
@@ -708,13 +793,12 @@ final class AbiAnalyzer {
                         }
                     }
                     for (String cr : sub.customRegArgs) {
-                        if (!written.contains(cr) && !savedPrologue.contains(cr)) customReadBeforeWrite.add(cr);
+                        if (!written.contains(cr) && !allSavedPrologue.contains(cr)) customReadBeforeWrite.add(cr);
                     }
                     maxStackArg = Math.max(maxStackArg, sub.stackArgs);
                 }
-            } else if (ins.getOpCount() > 0 && ins.getOpKind(0) == OpKind.REGISTER && modifiesOp0(m)) {
-                int r0 = ins.getOpRegister(0);
-                if (isFullOr32Write(r0, m, ins)) written.add(FunctionSsa.canonicalReg(r0));
+            } else {
+                recordInstructionWrites(ins, written, written8, written16);
             }
             fp = Effects.advanceFp(sp, fp, line);
             sp = Effects.advance(sp, line);
@@ -724,19 +808,32 @@ final class AbiAnalyzer {
         var rpo = flow.rpoOrder();
         boolean entryHadCall = blocks.getFirst().lines().stream().anyMatch(Listing.Line::call);
         List<Set<String>> outWritten = new ArrayList<>(n);
-        for (int bi = 0; bi < n; bi++) outWritten.add(null);
+        List<Set<String>> outWritten8 = new ArrayList<>(n);
+        List<Set<String>> outWritten16 = new ArrayList<>(n);
+        for (int bi = 0; bi < n; bi++) { outWritten.add(null); outWritten8.add(null); outWritten16.add(null); }
         outWritten.set(0, written);
+        outWritten8.set(0, written8);
+        outWritten16.set(0, written16);
         for (int bi : rpo) {
             if (bi == 0) continue;
-            Set<String> inW = null;
+            Set<String> inW = null, inW8 = null, inW16 = null;
             for (int p : preds.get(bi)) {
                 Set<String> pw = outWritten.get(p);
                 if (pw != null) {
-                    if (inW == null) inW = new HashSet<>(pw);
-                    else inW.retainAll(pw);
+                    if (inW == null) inW = new HashSet<>(pw); else inW.retainAll(pw);
+                }
+                Set<String> pw8 = outWritten8.get(p);
+                if (pw8 != null) {
+                    if (inW8 == null) inW8 = new HashSet<>(pw8); else inW8.retainAll(pw8);
+                }
+                Set<String> pw16 = outWritten16.get(p);
+                if (pw16 != null) {
+                    if (inW16 == null) inW16 = new HashSet<>(pw16); else inW16.retainAll(pw16);
                 }
             }
             Set<String> blkWritten = inW != null ? inW : new HashSet<>(written);
+            Set<String> blkWritten8 = inW8 != null ? inW8 : new HashSet<>(written8);
+            Set<String> blkWritten16 = inW16 != null ? inW16 : new HashSet<>(written16);
             boolean hitCall = entryHadCall;
             for (var line : blocks.get(bi).lines()) {
                 Instruction ins = line.insn();
@@ -747,23 +844,22 @@ final class AbiAnalyzer {
                         && savedPrologue.contains(FunctionSsa.canonicalReg(ins.getOp0Register()))) continue;
                 if (line.call()) {
                     if (ins.getOpCount() > 0 && ins.getOpKind(0) == OpKind.REGISTER) {
-                        recordCustomRegRead(ins.getOpRegister(0), blkWritten, customReadBeforeWrite, savedPrologue, sysV64);
+                        recordCustomRegRead(ins.getOpRegister(0), false, blkWritten, blkWritten8, blkWritten16, customReadBeforeWrite, allSavedPrologue, sysV64);
                     }
                     clobberVolatiles(blkWritten, sysV64);
                     hitCall = true;
                     continue;
                 }
                 if (!hitCall) {
-                    scanOperandReads(ins, blkWritten, readBeforeWrite, customReadBeforeWrite, savedPrologue, xmmArg, xmmDouble, sysV64);
+                    scanOperandReads(ins, blkWritten, blkWritten8, blkWritten16, readBeforeWrite, customReadBeforeWrite, allSavedPrologue, xmmArg, xmmDouble, sysV64);
                 } else {
-                    scanCustomOperandReads(ins, blkWritten, customReadBeforeWrite, savedPrologue, sysV64);
+                    scanCustomOperandReads(ins, blkWritten, blkWritten8, blkWritten16, customReadBeforeWrite, allSavedPrologue, sysV64);
                 }
-                if (ins.getOpCount() > 0 && ins.getOpKind(0) == OpKind.REGISTER && modifiesOp0(m)) {
-                    int r0 = ins.getOpRegister(0);
-                    if (isFullOr32Write(r0, m, ins)) blkWritten.add(FunctionSsa.canonicalReg(r0));
-                }
+                recordInstructionWrites(ins, blkWritten, blkWritten8, blkWritten16);
             }
             outWritten.set(bi, blkWritten);
+            outWritten8.set(bi, blkWritten8);
+            outWritten16.set(bi, blkWritten16);
         }
 
         // 2. Per-block Return-Value analysis (RAX, RDX, XMM0 float/double)
@@ -835,14 +931,197 @@ final class AbiAnalyzer {
         if (maxStackArg > 0) regArgs = maxRegSlots;
 
         List<String> customList = List.copyOf(customReadBeforeWrite);
-        if (retPaths == 0) return new AbiInfo(regArgs, maxStackArg, false, false, RetKind.VOID, xmmArg, xmmDouble, argMask, customList, true);
+        List<String> customRets = List.of();
+        if (retPaths > 0 && raxPaths == 0 && xmmPaths == 0) {
+            customRets = detectCustomRetRegs(image, range, blocks, preds, rpoPos, allSavedPrologue, visiting, depth, sysV64);
+        }
+        if (retPaths == 0) return new AbiInfo(regArgs, maxStackArg, false, false, RetKind.VOID, xmmArg, xmmDouble, argMask, customList, true, List.of());
         RetKind rk;
         if (returnsXmm && !returnsRax) rk = xmmRetBits == 64 ? RetKind.FLOAT64 : RetKind.FLOAT32;
         else if (returnsRdx) rk = RetKind.PAIR_128;
         else if (returnsRax) rk = (raxByteOnlyPaths > 0 && (raxByteOnlyPaths + raxBoolConstPaths) == retPaths) ? RetKind.INT8 : RetKind.INT64;
         else if (returnsXmm) rk = xmmRetBits == 64 ? RetKind.FLOAT64 : RetKind.FLOAT32;
         else rk = RetKind.VOID;
-        return new AbiInfo(regArgs, maxStackArg, returnsRax, returnsRdx, rk, xmmArg, xmmDouble, argMask, customList, true);
+        return new AbiInfo(regArgs, maxStackArg, returnsRax, returnsRdx, rk, xmmArg, xmmDouble, argMask, customList, true, customRets);
+    }
+
+    private static Set<Long> detectProloguePushRvas(List<Flow.Block> blocks, boolean sysV64) {
+        if (blocks.isEmpty()) return Set.of();
+        Set<Long> rvas = new HashSet<>();
+        for (var l : blocks.getFirst().lines()) {
+            Instruction ins = l.insn();
+            if (ins == null) break;
+            int m = ins.getMnemonic();
+            if (m == Mnemonic.ENDBR64 || m == Mnemonic.ENDBR32 || m == Mnemonic.NOP) continue;
+            if (m == Mnemonic.PUSH && ins.getOp0Kind() == OpKind.REGISTER) {
+                String c = FunctionSsa.canonicalReg(ins.getOp0Register());
+                // Skip both callee-saved prologue saves AND LLVM/Rustc/MSVC 1-byte stack-alloc idioms (`push rax` == `sub rsp, 8`)
+                if (FunctionSsa.isCalleeSaved(c, sysV64) || c.equals("rax") || c.equals("r10") || c.equals("r11")) {
+                    rvas.add(l.rva());
+                }
+            } else if (m == Mnemonic.SUB && ins.getOp0Kind() == OpKind.REGISTER
+                    && (ins.getOp0Register() == Register.RSP || ins.getOp0Register() == Register.ESP)) {
+                break;
+            } else if (m != Mnemonic.MOV && m != Mnemonic.LEA) {
+                break;
+            }
+        }
+        return rvas;
+    }
+
+    private static List<String> detectCustomRetRegs(Image image, Image.Range range, List<Flow.Block> blocks,
+                                                    List<List<Integer>> preds, int[] rpoPos, Set<String> savedPrologue,
+                                                    Set<Long> visiting, int depth, boolean sysV64) {
+        Set<String> common = null;
+        for (int bi = 0; bi < blocks.size(); bi++) {
+            var tail = blocks.get(bi).tail();
+            Set<String> pathRets;
+            if (tail.flow() == FlowControl.RETURN) {
+                pathRets = traceCustomRetRegsInBlock(blocks, preds, rpoPos, bi, savedPrologue, sysV64, true, 0);
+            } else if (tail.flow() == FlowControl.UNCONDITIONAL_BRANCH && tail.target() != -1 && !range.contains(tail.target())) {
+                var sub = analyzeRec(image, tail.target(), visiting, depth + 1);
+                pathRets = (sub.known && !sub.customRetRegs.isEmpty()) ? new LinkedHashSet<>(sub.customRetRegs) : Set.of();
+            } else if (tail.flow() == FlowControl.INDIRECT_BRANCH && tail.relative() >= 0) {
+                AbiInfo sub = forImport(peNames(image).imports.get(tail.relative()), 64, sysV64);
+                if (sub != null && sub.known) pathRets = Set.of();
+                else continue;
+            } else {
+                continue;
+            }
+            if (common == null) common = new LinkedHashSet<>(pathRets);
+            else common.retainAll(pathRets);
+            if (common.isEmpty()) return List.of();
+        }
+        return common == null ? List.of() : List.copyOf(common);
+    }
+
+    private static Set<String> traceCustomRetRegsInBlock(List<Flow.Block> blocks, List<List<Integer>> preds, int[] rpoPos,
+                                                         int bi, Set<String> savedPrologue, boolean sysV64,
+                                                         boolean inRetBlock, int hop) {
+        if (hop > 6 || bi < 0) return Set.of();
+        var lines = blocks.get(bi).lines();
+        Set<String> liveOut = new LinkedHashSet<>();
+        Set<String> readAfter = new HashSet<>();
+        boolean hitCall = false;
+
+        int startIdx = (inRetBlock && !lines.isEmpty() && lines.getLast().flow() == FlowControl.RETURN)
+            ? lines.size() - 2 : lines.size() - 1;
+        for (int i = startIdx; i >= 0; i--) {
+            var line = lines.get(i);
+            Instruction ins = line.insn();
+            if (ins == null) continue;
+            if (line.call()) {
+                hitCall = true;
+                // Volatiles clobbered across call; non-volatiles survive unless saved in prologue
+                readAfter.add("rax"); readAfter.add("rcx"); readAfter.add("rdx");
+                readAfter.add("r8"); readAfter.add("r9"); readAfter.add("r10"); readAfter.add("r11");
+                if (sysV64) { readAfter.add("rdi"); readAfter.add("rsi"); }
+                continue;
+            }
+            int m = ins.getMnemonic();
+            if (ins.getOpCount() > 0 && ins.getOpKind(0) == OpKind.REGISTER && modifiesOp0(m)) {
+                int r0 = ins.getOpRegister(0);
+                String c = FunctionSsa.canonicalReg(r0);
+                boolean isStackRestore = m == Mnemonic.POP
+                    || (m == Mnemonic.MOV && ins.getOpCount() == 2 && ins.getOp1Kind() == OpKind.MEMORY
+                        && (ins.getMemoryBase() == Register.RSP || ins.getMemoryBase() == Register.RBP)
+                        && ins.getMemoryIndex() == Register.NONE);
+                if (!isStackRestore && isFullOr32Write(r0, m, ins) && !readAfter.contains(c)
+                        && isCustomRetCandidate(c, savedPrologue, sysV64, inRetBlock && !hitCall, m)) {
+                    liveOut.add(c);
+                }
+            }
+            // Record registers read by this instruction so earlier writes feeding it are not mistaken for live-out returns
+            for (int op = 0; op < ins.getOpCount(); op++) {
+                int kind = ins.getOpKind(op);
+                if (kind == OpKind.MEMORY) {
+                    if (ins.getMemoryBase() != Register.NONE) readAfter.add(FunctionSsa.canonicalReg(ins.getMemoryBase()));
+                    if (ins.getMemoryIndex() != Register.NONE) readAfter.add(FunctionSsa.canonicalReg(ins.getMemoryIndex()));
+                } else if (kind == OpKind.REGISTER && !(op == 0 && isPureWriteOp(m, ins))) {
+                    readAfter.add(FunctionSsa.canonicalReg(ins.getOpRegister(op)));
+                }
+            }
+        }
+
+        if (!liveOut.isEmpty()) return liveOut;
+        // If this return block was a bare epilogue (e.g. `add rsp, 0x20; ret`), check earlier predecessors
+        List<Integer> earlier = new ArrayList<>();
+        for (int p : preds.get(bi)) if (rpoPos[p] < rpoPos[bi]) earlier.add(p);
+        if (earlier.isEmpty()) return Set.of();
+        Set<String> merged = null;
+        for (int p : earlier) {
+            Set<String> sub = traceCustomRetRegsInBlock(blocks, preds, rpoPos, p, savedPrologue, sysV64, false, hop + 1);
+            if (merged == null) merged = new LinkedHashSet<>(sub);
+            else merged.retainAll(sub);
+            if (merged.isEmpty()) return Set.of();
+        }
+        if (merged == null) return Set.of();
+        merged.removeAll(readAfter);
+        return merged;
+    }
+
+    private static boolean isCustomRetCandidate(String c, Set<String> savedPrologue, boolean sysV64,
+                                                boolean directInRetBlock, int mnemonic) {
+        if (c.equals("rax") || c.equals("rsp") || c.equals("rbp") || c.startsWith("xmm") || c.startsWith("reg_")) {
+            return false;
+        }
+        if (savedPrologue.contains(c)) return false;
+        if (FunctionSsa.isCalleeSaved(c, sysV64)) return true;
+        // On SysV64, allow direct compute writes to rdi/rsi immediately before ret (custom ASM)
+        if (sysV64 && directInRetBlock && (c.equals("rdi") || c.equals("rsi"))) {
+            return mnemonic == Mnemonic.MOV || mnemonic == Mnemonic.LEA || mnemonic == Mnemonic.ADD
+                || mnemonic == Mnemonic.SUB || mnemonic == Mnemonic.XOR || mnemonic == Mnemonic.OR
+                || mnemonic == Mnemonic.AND || mnemonic == Mnemonic.IMUL || mnemonic == Mnemonic.MOVZX
+                || mnemonic == Mnemonic.MOVSX || mnemonic == Mnemonic.MOVSXD;
+        }
+        return false;
+    }
+
+    private static void recordInstructionWrites(Instruction ins, Set<String> written, Set<String> written8, Set<String> written16) {
+        int m = ins.getMnemonic();
+        if (m == Mnemonic.CPUID) {
+            written.add("rax"); written.add("rbx"); written.add("rcx"); written.add("rdx");
+            return;
+        }
+        if (m == Mnemonic.RDTSC || m == Mnemonic.XGETBV) {
+            written.add("rax"); written.add("rdx");
+            return;
+        }
+        if (m == Mnemonic.RDTSCP) {
+            written.add("rax"); written.add("rcx"); written.add("rdx");
+            return;
+        }
+        if (m == Mnemonic.CDQ || m == Mnemonic.CQO) {
+            written.add("rdx");
+            return;
+        }
+        if (m == Mnemonic.CDQE || m == Mnemonic.CWDE) {
+            written.add("rax");
+            return;
+        }
+        if (m == Mnemonic.XCHG && ins.getOpCount() == 2) {
+            if (ins.getOp0Kind() == OpKind.REGISTER && isFullOr32Write(ins.getOp0Register(), m, ins)) {
+                written.add(FunctionSsa.canonicalReg(ins.getOp0Register()));
+            }
+            if (ins.getOp1Kind() == OpKind.REGISTER && isFullOr32Write(ins.getOp1Register(), m, ins)) {
+                written.add(FunctionSsa.canonicalReg(ins.getOp1Register()));
+            }
+            return;
+        }
+        if (ins.getOpCount() > 0 && ins.getOpKind(0) == OpKind.REGISTER && modifiesOp0(m)) {
+            int r0 = ins.getOpRegister(0);
+            String c = FunctionSsa.canonicalReg(r0);
+            int bits = FunctionSsa.regBits(r0);
+            if (bits >= 32) {
+                written.add(c);
+            } else if (bits == 16 && (isPureWriteOp(m, ins) || m == Mnemonic.XOR || m == Mnemonic.SUB)) {
+                written16.add(c);
+                written8.add(c);
+            } else if (bits == 8 && (isPureWriteOp(m, ins) || (m >= Mnemonic.SETA && m <= Mnemonic.SETS)
+                    || m == Mnemonic.XOR || m == Mnemonic.SUB)) {
+                written8.add(c);
+            }
+        }
     }
 
     private static Set<String> detectPrologueSavedGprs(List<Flow.Block> blocks, boolean sysV64) {
@@ -886,7 +1165,7 @@ final class AbiAnalyzer {
             || m == Mnemonic.MOVUPS || m == Mnemonic.MOVAPD || m == Mnemonic.MOVUPD;
     }
 
-    private static Set<Long> detectSavedXmmPrologueRvas(List<Flow.Block> blocks, boolean sysV64) {
+    private static Set<Long> detectSavedXmmPrologueRvas(List<Flow.Block> blocks, boolean sysV64, Set<String> savedMemRegsOut) {
         if (blocks.isEmpty()) return Set.of();
         Map<String, Long> saveRvaByReg = new HashMap<>();
         Set<String> touched = new HashSet<>();
@@ -926,7 +1205,10 @@ final class AbiAnalyzer {
         }
         Set<Long> out = new HashSet<>();
         for (var e : saveRvaByReg.entrySet()) {
-            if (restored.contains(e.getKey())) out.add(e.getValue());
+            if (restored.contains(e.getKey())) {
+                out.add(e.getValue());
+                if (savedMemRegsOut != null) savedMemRegsOut.add(e.getKey());
+            }
         }
         return out;
     }
@@ -1057,17 +1339,14 @@ final class AbiAnalyzer {
 
     private static void scanOperandReads(Instruction ins, Set<String> written, Set<String> readBeforeWrite,
                                          boolean[] xmmArg, boolean[] xmmDouble) {
-        scanOperandReads(ins, written, readBeforeWrite, null, Set.of(), xmmArg, xmmDouble, false);
+        scanOperandReads(ins, written, Set.of(), Set.of(), readBeforeWrite, null, Set.of(), xmmArg, xmmDouble, false);
     }
 
-    private static void scanOperandReads(Instruction ins, Set<String> written, Set<String> readBeforeWrite,
-                                         Set<String> customReadBeforeWrite, Set<String> savedPrologue,
-                                         boolean[] xmmArg, boolean[] xmmDouble, boolean sysV64) {
+    private static void scanOperandReads(Instruction ins, Set<String> written, Set<String> written8, Set<String> written16,
+                                         Set<String> readBeforeWrite, Set<String> customReadBeforeWrite,
+                                         Set<String> savedPrologue, boolean[] xmmArg, boolean[] xmmDouble, boolean sysV64) {
         int m = ins.getMnemonic();
-        if (ins.getOpCount()==2 && ins.getOpKind(0)==OpKind.REGISTER &&
-                ins.getOpKind(1)==OpKind.REGISTER && ins.getOpRegister(0)==ins.getOpRegister(1) &&
-                (m==Mnemonic.XOR || m==Mnemonic.SUB || m==Mnemonic.XORPS ||
-                 m==Mnemonic.XORPD || m==Mnemonic.PXOR)) return;
+        if (isSelfZeroOrConstIdiom(m, ins)) return;
         int fb = scalarFloatBits(m);
         for (int op = 0; op < ins.getOpCount(); op++) {
             int kind = ins.getOpKind(op);
@@ -1075,43 +1354,77 @@ final class AbiAnalyzer {
                 int base = ins.getMemoryBase(), idx = ins.getMemoryIndex();
                 if (base != Register.NONE) {
                     recordRegRead(base, fb, written, readBeforeWrite, xmmArg, xmmDouble, sysV64);
-                    if (customReadBeforeWrite != null) recordCustomRegRead(base, written, customReadBeforeWrite, savedPrologue, sysV64);
+                    if (customReadBeforeWrite != null) {
+                        recordCustomRegRead(base, true, written, written8, written16, customReadBeforeWrite, savedPrologue, sysV64);
+                    }
                 }
                 if (idx != Register.NONE) {
                     recordRegRead(idx, fb, written, readBeforeWrite, xmmArg, xmmDouble, sysV64);
-                    if (customReadBeforeWrite != null) recordCustomRegRead(idx, written, customReadBeforeWrite, savedPrologue, sysV64);
+                    if (customReadBeforeWrite != null) {
+                        recordCustomRegRead(idx, true, written, written8, written16, customReadBeforeWrite, savedPrologue, sysV64);
+                    }
                 }
             } else if (kind == OpKind.REGISTER) {
                 if (!((op == 0) && isPureWriteOp(m, ins))) {
                     int r = ins.getOpRegister(op);
                     recordRegRead(r, fb, written, readBeforeWrite, xmmArg, xmmDouble, sysV64);
-                    if (customReadBeforeWrite != null) recordCustomRegRead(r, written, customReadBeforeWrite, savedPrologue, sysV64);
+                    if (customReadBeforeWrite != null) {
+                        recordCustomRegRead(r, false, written, written8, written16, customReadBeforeWrite, savedPrologue, sysV64);
+                    }
                 }
             }
         }
     }
 
-    private static void scanCustomOperandReads(Instruction ins, Set<String> written, Set<String> customReadBeforeWrite,
-                                               Set<String> savedPrologue, boolean sysV64) {
+    private static void scanCustomOperandReads(Instruction ins, Set<String> written, Set<String> written8, Set<String> written16,
+                                               Set<String> customReadBeforeWrite, Set<String> savedPrologue, boolean sysV64) {
         int m = ins.getMnemonic();
-        if (ins.getOpCount() == 2 && ins.getOpKind(0) == OpKind.REGISTER && ins.getOpKind(1) == OpKind.REGISTER
-                && ins.getOpRegister(0) == ins.getOpRegister(1) && (m == Mnemonic.XOR || m == Mnemonic.SUB)) return;
+        if (isSelfZeroOrConstIdiom(m, ins)) return;
         for (int op = 0; op < ins.getOpCount(); op++) {
             int kind = ins.getOpKind(op);
             if (kind == OpKind.MEMORY) {
-                if (ins.getMemoryBase() != Register.NONE) recordCustomRegRead(ins.getMemoryBase(), written, customReadBeforeWrite, savedPrologue, sysV64);
-                if (ins.getMemoryIndex() != Register.NONE) recordCustomRegRead(ins.getMemoryIndex(), written, customReadBeforeWrite, savedPrologue, sysV64);
+                if (ins.getMemoryBase() != Register.NONE) {
+                    recordCustomRegRead(ins.getMemoryBase(), true, written, written8, written16, customReadBeforeWrite, savedPrologue, sysV64);
+                }
+                if (ins.getMemoryIndex() != Register.NONE) {
+                    recordCustomRegRead(ins.getMemoryIndex(), true, written, written8, written16, customReadBeforeWrite, savedPrologue, sysV64);
+                }
             } else if (kind == OpKind.REGISTER && !((op == 0) && isPureWriteOp(m, ins))) {
-                recordCustomRegRead(ins.getOpRegister(op), written, customReadBeforeWrite, savedPrologue, sysV64);
+                recordCustomRegRead(ins.getOpRegister(op), false, written, written8, written16, customReadBeforeWrite, savedPrologue, sysV64);
             }
         }
     }
 
-    private static void recordCustomRegRead(int reg, Set<String> written, Set<String> customReadBeforeWrite,
+    private static boolean isSelfZeroOrConstIdiom(int m, Instruction ins) {
+        if (ins.getOpCount() == 2 && ins.getOpKind(0) == OpKind.REGISTER && ins.getOpKind(1) == OpKind.REGISTER
+                && ins.getOpRegister(0) == ins.getOpRegister(1)
+                && (m == Mnemonic.XOR || m == Mnemonic.SUB || m == Mnemonic.XORPS
+                    || m == Mnemonic.XORPD || m == Mnemonic.PXOR)) {
+            return true;
+        }
+        if (ins.getOpCount() == 2 && ins.getOpKind(0) == OpKind.REGISTER
+                && ins.getOpKind(1) >= OpKind.IMMEDIATE8 && ins.getOpKind(1) <= OpKind.IMMEDIATE32TO64) {
+            if (m == Mnemonic.AND && ins.getImmediate(1) == 0L) return true;
+            if (m == Mnemonic.OR) {
+                long imm = ins.getImmediate(1);
+                if (imm == -1L || imm == 0xFFFFFFFFL || imm == 0xFFL || imm == 0xFFFFL) return true;
+            }
+        }
+        return false;
+    }
+
+    private static void recordCustomRegRead(int reg, boolean asMemAddr, Set<String> written, Set<String> written8,
+                                            Set<String> written16, Set<String> customReadBeforeWrite,
                                             Set<String> savedPrologue, boolean sysV64) {
         String c = FunctionSsa.canonicalReg(reg);
-        if (c.equals("rsp") || c.equals("rbp")) return;
-        if (FunctionSsa.isCalleeSaved(c, sysV64) && !written.contains(c) && !savedPrologue.contains(c)) {
+        if (c.equals("rsp") || c.startsWith("reg_") || c.startsWith("xmm")) return;
+        if (written.contains(c) || savedPrologue.contains(c)) return;
+        int bits = asMemAddr ? 64 : FunctionSsa.regBits(reg);
+        if (bits == 8 && written8.contains(c)) return;
+        if (bits == 16 && written16.contains(c)) return;
+        if (FunctionSsa.isCalleeSaved(c, sysV64)) {
+            customReadBeforeWrite.add(c);
+        } else if ((c.equals("rax") || c.equals("r10") || c.equals("r11")) && (asMemAddr || bits >= 32)) {
             customReadBeforeWrite.add(c);
         }
     }
@@ -1160,7 +1473,8 @@ final class AbiAnalyzer {
                 || m == Mnemonic.VMOVDQA || m == Mnemonic.VMOVDQU || m == Mnemonic.VMOVSS || m == Mnemonic.VMOVSD
                 || m == Mnemonic.VADDSS || m == Mnemonic.VADDSD || m == Mnemonic.VSUBSS || m == Mnemonic.VSUBSD
                 || m == Mnemonic.VMULSS || m == Mnemonic.VMULSD || m == Mnemonic.VDIVSS || m == Mnemonic.VDIVSD
-                || m == Mnemonic.VPXOR || m == Mnemonic.VXORPS || m == Mnemonic.VXORPD) {
+                || m == Mnemonic.VPXOR || m == Mnemonic.VXORPS || m == Mnemonic.VXORPD
+                || (m >= Mnemonic.SETA && m <= Mnemonic.SETS)) {
             return true;
         }
         return (m == Mnemonic.XOR || m == Mnemonic.XORPS || m == Mnemonic.XORPD || m == Mnemonic.PXOR)

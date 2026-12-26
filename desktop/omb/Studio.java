@@ -8,7 +8,7 @@ import javax.swing.*;
 import static omb.Style.*;
 
 public final class Studio {
-    final JFrame frame = new JFrame("OhMyBinary 2.1.0");
+    final JFrame frame = new JFrame("OhMyBinary 3.0.0");
     final JProgressBar indexBar = new JProgressBar(0, 100);
     final Inspector inspector = new Inspector(this::go);
     final DiffPane diff = new DiffPane();
@@ -94,6 +94,11 @@ public final class Studio {
         splitToggle.addActionListener(e -> updateSplitView());
 
         frame.setMinimumSize(new Dimension(1050, 620));
+        frame.addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override public void windowClosed(java.awt.event.WindowEvent e) {
+                if (data != null) data.closeDiskStore();
+            }
+        });
         var screen = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
         frame.setSize(Math.min(1420, screen.width), Math.min(890, screen.height));
         frame.setLocationRelativeTo(null);
@@ -432,7 +437,7 @@ public final class Studio {
         search.reset();
         triage.reset();
         typesPane.refresh();
-        frame.setTitle(image.name() + " — OhMyBinary 2.1.0");
+        frame.setTitle(image.name() + " — OhMyBinary 3.0.0");
         String archTag = image.isa() == Image.Isa.ARM64 ? "ARM64" : (image.isa().name() + image.bits());
         file.setText("%s/%s · %,d B".formatted(image.format(), archTag, image.data().length));
         file.setToolTipText(image.name() + "  |  SHA-256: " + image.hash());
@@ -875,7 +880,9 @@ public final class Studio {
         pin.setEnabled(true);
         pin.setText(pinned == null ? I18n.t("기준 고정", "Pin Base") : I18n.t("고정 해제", "Unpin"));
         status.setText("RVA %08X - %08X    |    %d bytes    |    Xrefs %,d%s"
-            .formatted(range.start(), range.end() - 1, range.size(), data.count, data.partial ? I18n.t("  (부분 색인)", "  (partial index)") : ""));
+            .formatted(range.start(), range.end() - 1, range.size(), data.xrefCount(),
+                data.isDiskBackedXrefs() ? I18n.t("  (디스크 전수 .ombx)", "  (exhaustive .ombx)")
+                    : (data.partial ? I18n.t("  (부분 색인)", "  (partial index)") : "")));
         detail();
         if (remember) travel.markCurrent();
     }
@@ -931,6 +938,21 @@ public final class Studio {
     public static void main(String[] args) throws Exception {
         if (args.length >= 2 && "--mcp".equals(args[0])) {
             McpServer.runStdio(Path.of(args[1]));
+            return;
+        }
+        if (args.length >= 3 && "--gen-flirt".equals(args[0])) {
+            var res = LibPackGenerator.generateFlirtFromPath(Path.of(args[1]), Path.of(args[2]));
+            System.out.printf("FLIRT pack OK: %d sigs (%d objs) -> %s%n",
+                res.signaturesGenerated(), res.objectsParsed(), res.outputFile());
+            return;
+        }
+        if (args.length >= 3 && "--gen-til".equals(args[0])) {
+            Path src = Path.of(args[1]), dst = Path.of(args[2]);
+            var res = src.toString().toLowerCase(Locale.ROOT).endsWith(".pdb")
+                ? LibPackGenerator.generateTilFromPdb(src, dst)
+                : LibPackGenerator.generateTilFromHeaders(src, dst);
+            System.out.printf("TIL pack OK: %d structs, %d enums, %d typedefs, %d APIs -> %s%n",
+                res.structs(), res.enums(), res.typedefs(), res.apiPrototypes(), res.outputFile());
             return;
         }
         SwingUtilities.invokeLater(() -> {

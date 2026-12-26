@@ -849,6 +849,10 @@ final class SsaDecompiler {
             };
             String extraPair = pairVarByCall.isEmpty() ? "" : " | pair64_t = inferred {rax, rdx} 128-bit call return";
             out.add(new FunctionC.Row(entry, "// [INFERRED] ABI return: " + retDesc + extraPair, false));
+            if (ssa.selfAbi.known() && ssa.selfAbi.isUsercall()) {
+                out.add(new FunctionC.Row(entry, "// [INFERRED] __usercall: "
+                    + ssa.selfAbi.formatUsercallPrototype(ssa.functionName, ssa.ptrBits, ssa.sysV64), false));
+            }
         }
         for (var note : ssa.detectedNotes) out.add(new FunctionC.Row(entry, "// [INFERRED] " + note, false));
         for (var sc : sehScopes) {
@@ -1583,9 +1587,43 @@ final class SsaDecompiler {
             case SWITCH -> {
                 int merge = (bi < ipdom.length && ipdom[bi] >= 0 && ipdom[bi] < ssa.blocks.size()) ? ipdom[bi] : stop;
                 String swExpr = term.args.length > 0 ? expr(term.args[0], term.rva, 0, 0) : term.text;
+                Flow.SwitchMeta swMeta = flow.switchMeta().get(bi);
+                if (swMeta != null && swMeta.caseBase() != 0 && !swExpr.contains("-")) {
+                    body.add(new FunctionC.Row(term.rva, pad + "// switch pattern: " + swMeta.pattern()
+                        + " (caseBase=0x" + Long.toHexString(swMeta.caseBase()) + ")", false));
+                }
                 body.add(new FunctionC.Row(term.rva, pad + "switch (" + swExpr + ") {", false));
                 Set<Integer> doneTargets = new LinkedHashSet<>();
-                if (term.switchTargets != null) {
+                if (swMeta != null && swMeta.caseValues().length > 0 && swMeta.caseValues().length == swMeta.targetBlocks().length) {
+                    // Group identical case target blocks into clean fall-through case labels (`case 0x41: case 0x42:`)
+                    Map<Integer, List<Integer>> byTarget = new LinkedHashMap<>();
+                    for (int c = 0; c < swMeta.caseValues().length; c++) {
+                        int tgt = swMeta.targetBlocks()[c];
+                        if (tgt < 0 || tgt >= ssa.blocks.size()) continue;
+                        byTarget.computeIfAbsent(tgt, k -> new ArrayList<>()).add(swMeta.caseValues()[c]);
+                    }
+                    for (var entrySw : byTarget.entrySet()) {
+                        int tgt = entrySw.getKey();
+                        for (int cv : entrySw.getValue()) {
+                            String cLbl = (cv >= 0x20 && cv <= 0x7e && swMeta.caseBase() >= 0x20)
+                                ? ("0x" + Integer.toHexString(cv) + " /* '" + (char) cv + "' */")
+                                : (cv >= 10 || cv < 0 ? ("0x" + Integer.toHexString(cv)) : Integer.toString(cv));
+                            body.add(new FunctionC.Row(term.rva, pad + "    case " + cLbl + ":", false));
+                        }
+                        if (!emitted.get(tgt) && predCount[tgt] == 1 && tgt != merge && depth < 12 && doneTargets.add(tgt)) {
+                            emitRegion(tgt, merge, pad + "        ", loopHead, loopExit, depth + 1);
+                            String lastEmitted = body.isEmpty() ? "" : body.getLast().text().trim();
+                            if (!lastEmitted.startsWith("return ") && !lastEmitted.equals("return;")) {
+                                body.add(new FunctionC.Row(ssa.blocks.get(tgt).startRva, pad + "        break;", false));
+                            }
+                        } else if (tgt != merge && depth < 12 && canCloneSharedTail(tgt, loopHead, loopExit)) {
+                            emitClonedTailBlock(tgt, pad + "        ", loopHead, loopExit);
+                        } else {
+                            usedLabels.set(tgt);
+                            body.add(new FunctionC.Row(term.rva, pad + "        goto loc_%08X;".formatted(ssa.blocks.get(tgt).startRva), false));
+                        }
+                    }
+                } else if (term.switchTargets != null) {
                     for (int c = 0; c < term.switchTargets.length; c++) {
                         int tgt = term.switchTargets[c];
                         if (tgt < 0 || tgt >= ssa.blocks.size()) continue;
@@ -2494,6 +2532,7 @@ final class SsaDecompiler {
             case TZCNT -> "omb_tzcnt(" + expr(n.args[0], useRva, 0, depth) + ", " + n.bits + ")";
             case LZCNT -> "omb_lzcnt(" + expr(n.args[0], useRva, 0, depth) + ", " + n.bits + ")";
             case FSQRT -> (n.bits == 32 ? "sqrtf(" : "sqrt(") + expr(n.args[0], useRva, 0, depth) + ")";
+            case FABS -> (n.bits == 32 ? "fabsf(" : "fabs(") + expr(n.args[0], useRva, 0, depth) + ")";
             case FMIN -> (n.bits == 32 ? "fminf(" : "fmin(") + expr(n.args[0], useRva, 0, depth) + ", " + expr(n.args[1], useRva, 0, depth) + ")";
             case FMAX -> (n.bits == 32 ? "fmaxf(" : "fmax(") + expr(n.args[0], useRva, 0, depth) + ", " + expr(n.args[1], useRva, 0, depth) + ")";
             case I2F -> "(" + cType(n.bits, true) + ")" + expr(n.args[0], useRva, 14, depth);

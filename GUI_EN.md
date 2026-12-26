@@ -1,6 +1,6 @@
-# OhMyBinary 2.0.1 — English User Guide & Shortcuts
+# OhMyBinary 3.0.0 — English User Guide & Shortcuts
 
-OhMyBinary is a self-contained portable Windows x64 reverse-engineering IDE featuring an SSA-C99 & ARM64 decompiler (PE32 / PE32+ / ELF32 / ELF64 / Mach-O 64 & Universal / Raw Shellcode) with SAILR `goto` elimination, MSVC C++ EH (FH3/FH4) & Go/Rust metadata recovery, pure-Java E-Graph + `msynth` MBA simplification, Blazytko 5x obfuscation triage & kernel RWX PE spoof detection, Partial CFG + Reprove Loop-PHI devirtualization, 26-tool built-in static MCP stdio server, and a native Win32 FFM x64 (auto HW-BP fallback) + GDB Remote RSP debugger.
+OhMyBinary is a self-contained portable Windows x64 reverse-engineering IDE featuring verified x86/x64 & ARM64 CFG/SSA-C99 decompilers (PE32 / PE32+ / ELF32 / ELF64 / Mach-O 64 & Universal / Raw Shellcode), disk-backed exhaustive `.ombx` XREFs (16.7M+ XREFs on 365 MB `msedge.dll`), pure-Java `.lib`/`.obj`/`.a`/`.o`/`.pdb`/`.h` -> `.ombflirt` & `.ombtil` bulk compilers, x87 FP stack / bitfield / 2-level switch / multi-inheritance C++ RTTI / `__usercall` recovery, SAILR `goto` elimination, ELF DWARF (v2–v5) & PDB locals/enums, RFC-2603 Rust v0 demangler, whole-binary BinDiff, live Java 25 & Python 3 scripting, pure-Java E-Graph + `msynth` MBA simplification, Blazytko 5x triage, 30-tool built-in static MCP stdio server, and a native Win32 FFM x64 (auto HW-BP fallback) + GDB Remote RSP debugger.
 
 ---
 
@@ -56,7 +56,12 @@ verify <rva>                  # Run Clang -O2 differential equivalence check
 devirt <rva> [steps]          # Run 100% static Guided Symbolic Deobfuscator
 vmdevirt <rva> [steps]        # Run 100% static Stack/Threaded VM Devirtualizer (De-NOR + C99)
 recompile_c <rva>             # Devirtualize to C99 & compile Clang -O2 x64 native patch bytes
-load_til <preset|all>         # Load built-in TIL (win32_core, ntdll_internals, pe_loader, network_crypto)
+load_til <preset|all>         # Load built-in TIL (win32_core, ntdll_internals, pe_loader, network_crypto, chromium_stl, linux_posix, crypto_structs)
+load_til_file <path.ombtil>   # Load a compiled portable .ombtil type library into Local Types
+gen_flirt <in> <out.ombflirt> # Compile .lib/.obj/.a/.o/PE+PDB into relocation-masked .ombflirt pack
+gen_til <in> <out.ombtil>     # Compile .h/.hpp directory or .pdb into portable .ombtil type library
+disk_xrefs                    # Inspect active disk-backed exhaustive .ombx XREF store stats
+bindiff <other_binary>        # Whole-binary patch diff (MATCHED/MODIFIED/ADDED/REMOVED functions)
 callsig <rva> <C func ptr>    # Force call-site prototype cast (Alt+Y) on an indirect call RVA
 mba <expr>                    # Simplify linear/nonlinear/polynomial MBA expression (SiMBA + E-Graph)
 egraph <expr> [bits]          # Run pure-Java E-Graph Equality Saturation + msynth oracle directly
@@ -84,7 +89,7 @@ for_funcs <filter> : <cmd>    # Batch-run any command across matching functions
 
 ## Built-in MCP Server (`--mcp`)
 
-Connect Claude, Cursor, Antigravity, or any MCP 2024-11-05 client directly to OhMyBinary with zero paid external tools:
+Connect Cursor, Antigravity, or any MCP 2024-11-05 client directly to OhMyBinary with zero paid external tools:
 
 ```json
 {
@@ -97,8 +102,8 @@ Connect Claude, Cursor, Antigravity, or any MCP 2024-11-05 client directly to Oh
 }
 ```
 
-Available 26 **100% static** tools:
-`get_binary_info`, `get_binary_fingerprint`, `list_functions`, `disassemble`, `decompile`, `deobfuscate_symbolic`, `devirtualize_vm`, `explore_partial_cfg`, `simplify_mba_egraph`, `xrefs`, `get_call_sites`, `search_aob`, `list_strings`, `triage`, `analyze_obfuscation_metrics`, `analyze_cpp_eh`, `analyze_go_rust_metadata`, `flirt_scan`, `emulate_static`, `rename_symbol`, `add_comment`, `import_header`, `load_til`, `lookup_api_signature`, `set_signature`, `set_call_signature`.
+Available 30 **100% static** tools:
+`get_binary_info`, `get_binary_fingerprint`, `list_functions`, `disassemble`, `decompile`, `deobfuscate_symbolic`, `devirtualize_vm`, `explore_partial_cfg`, `simplify_mba_egraph`, `xrefs`, `get_call_sites`, `search_aob`, `list_strings`, `triage`, `analyze_obfuscation_metrics`, `analyze_cpp_eh`, `analyze_go_rust_metadata`, `flirt_scan`, `generate_flirt_pack`, `emulate_static`, `rename_symbol`, `add_comment`, `import_header`, `load_til`, `generate_til_pack`, `lookup_api_signature`, `set_signature`, `set_call_signature`, `diff_binaries`, `demangle_symbol`.
 
 ---
 

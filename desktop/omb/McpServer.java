@@ -13,7 +13,7 @@ import java.util.*;
  */
 final class McpServer {
     private static final String SERVER_NAME = "ohmybinary-mcp";
-    private static final String SERVER_VERSION = "2.1.0";
+    private static final String SERVER_VERSION = "3.0.0";
     private static final String PROTOCOL_VERSION = "2024-11-05";
 
     private final Analysis data;
@@ -97,10 +97,12 @@ final class McpServer {
                 var sb = new StringBuilder();
                 sb.append("File: %s\nFormat: %s%d (%s)\nSHA-256: %s\nImageBase: 0x%X\nEntryPoint RVA: 0x%X\n"
                     .formatted(img.name(), img.format(), img.bits(), img.isa(), img.hash(), img.base(), img.entry()));
-                sb.append("Functions: %d | Imports: %d | Exports: %d | Strings: %d | Xrefs: %d | RTTI VTables: %d | FLIRT: %d\n\nSections:\n"
+                sb.append("Functions: %d | Imports: %d | Exports: %d | Strings: %d | Xrefs: %,d%s | RTTI VTables: %d | FLIRT: %d\n\nSections:\n"
                     .formatted(img.ranges().stream().filter(Image.Range::isFunction).count(),
                         data.symbols.pe.imports.size(), data.symbols.pe.exports.size(),
-                        data.catalog.strings.size(), data.count, data.vtables.size(), data.flirtHits.size()));
+                        data.catalog.strings.size(), data.xrefCount(),
+                        data.isDiskBackedXrefs() ? " (exhaustive .ombx)" : "",
+                        data.vtables.size(), data.flirtHits.size()));
                 for (var s : img.sections()) {
                     sb.append("  %-10s RVA=0x%08X VSize=0x%X Raw=0x%X Perms=%s Entropy=%.2f\n"
                         .formatted(s.name(), s.rva(), s.virtualSize(), s.rawSize(), s.perms(), s.entropy(img.data())));
@@ -176,8 +178,8 @@ final class McpServer {
             }
             case "xrefs" -> {
                 long rva = parseAddr(str(args.get("rva")));
-                var in = data.incoming.getOrDefault(rva, data.dataIncoming.getOrDefault(rva, List.of()));
-                var out = data.outgoing.getOrDefault(rva, List.of());
+                var in = data.incomingOrDataRefs(rva);
+                var out = data.outgoingRefs(rva);
                 var sb = new StringBuilder();
                 sb.append("Incoming (%d):\n".formatted(in.size()));
                 for (var ref : in) sb.append("  <- 0x%08X  %-5s  %s\n".formatted(ref.from(), ref.kind(), data.describe(ref.from())));
@@ -374,7 +376,7 @@ final class McpServer {
                 // Blazytko automated string decryption enabler: enumerate all callers and recovered SSA call arguments!
                 long targetRva = parseAddr(str(args.get("rva")));
                 int limit = Math.clamp(intArg(args, "limit", 50), 1, 200);
-                var refs = data.incoming.getOrDefault(targetRva, List.of());
+                var refs = data.incomingRefs(targetRva);
                 Set<Long> uniqueCallers = new LinkedHashSet<>();
                 for (var ref : refs) {
                     if ("call".equals(ref.kind())) {
@@ -436,6 +438,37 @@ final class McpServer {
                 String sym = str(args.get("symbol"));
                 if (sym == null || sym.isBlank()) throw new IllegalArgumentException("Missing symbol parameter");
                 yield Demangler.demangle(sym.strip());
+            }
+            case "generate_flirt_pack" -> {
+                String inP = str(args.get("input_path"));
+                String outP = str(args.get("output_path"));
+                if (inP == null || inP.isBlank() || outP == null || outP.isBlank()) {
+                    throw new IllegalArgumentException("Missing input_path or output_path");
+                }
+                try {
+                    var res = LibPackGenerator.generateFlirtFromPath(Path.of(inP.strip()), Path.of(outP.strip()));
+                    yield "Generated .ombflirt: %d sigs (%d objs, %d skipped, %d dedup/collisions) -> %s"
+                        .formatted(res.signaturesGenerated(), res.objectsParsed(), res.skippedShort(), res.duplicatesDropped(), res.outputFile());
+                } catch (IOException ex) {
+                    throw new IllegalArgumentException("FLIRT generation failed: " + ex.getMessage());
+                }
+            }
+            case "generate_til_pack" -> {
+                String inP = str(args.get("input_path"));
+                String outP = str(args.get("output_path"));
+                if (inP == null || inP.isBlank() || outP == null || outP.isBlank()) {
+                    throw new IllegalArgumentException("Missing input_path or output_path");
+                }
+                try {
+                    Path src = Path.of(inP.strip()), dst = Path.of(outP.strip());
+                    var res = src.toString().toLowerCase(Locale.ROOT).endsWith(".pdb")
+                        ? LibPackGenerator.generateTilFromPdb(src, dst)
+                        : LibPackGenerator.generateTilFromHeaders(src, dst);
+                    yield "Generated .ombtil: %d structs, %d enums, %d typedefs, %d APIs -> %s"
+                        .formatted(res.structs(), res.enums(), res.typedefs(), res.apiPrototypes(), res.outputFile());
+                } catch (IOException ex) {
+                    throw new IllegalArgumentException("TIL generation failed: " + ex.getMessage());
+                }
             }
             default -> throw new IllegalArgumentException("Unknown tool: " + name);
         };
@@ -524,6 +557,10 @@ final class McpServer {
                 "{\"other_path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}", "other_path")
             + "," + toolDef("demangle_symbol", "Demangle MSVC C++ (?), Itanium C++ (_Z), or RFC-2603 Rust v0 (_R) symbols.",
                 "{\"symbol\":{\"type\":\"string\"}}", "symbol")
+            + "," + toolDef("generate_flirt_pack", "Generate relocation-masked .ombflirt signature pack from COFF .lib/.obj or ELF .a/.o archives or directories.",
+                "{\"input_path\":{\"type\":\"string\"},\"output_path\":{\"type\":\"string\"}}", "input_path", "output_path")
+            + "," + toolDef("generate_til_pack", "Compile C/C++ .h/.hpp header directory or Windows .pdb TPI stream into a reusable .ombtil Type Library.",
+                "{\"input_path\":{\"type\":\"string\"},\"output_path\":{\"type\":\"string\"}}", "input_path", "output_path")
             + "]";
     }
 

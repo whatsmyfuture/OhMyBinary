@@ -84,7 +84,7 @@ public final class OmbApi {
     }
 
     public List<Long> xrefsTo(long rva) {
-        return data.incoming.getOrDefault(rva, data.dataIncoming.getOrDefault(rva, List.of()))
+        return data.incomingOrDataRefs(rva)
             .stream().map(Analysis.Ref::from).toList();
     }
 

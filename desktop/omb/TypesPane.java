@@ -22,6 +22,8 @@ final class TypesPane {
             "Local C Structs / Unions / TIL (press 'T' to apply struct offsets)"), BODY, muted));
         bar.add(row(
             button(I18n.t("TIL 로드", "Load TIL"), I18n.t("내장 Windows/NT/PE/Network/Crypto 타입 라이브러리(TIL) 불러오기", "Load built-in Win32/NtDll/PE/Network/Crypto Type Library (TIL)"), this::loadTilDialog),
+            button(I18n.t(".ombtil 로드", "Load .ombtil"), I18n.t("외부 .ombtil 타입 라이브러리 파일 로드", "Load external .ombtil Type Library file"), this::loadOmbtilFileDialog),
+            button(I18n.t("TIL 생성", "Gen .ombtil"), I18n.t(".h 헤더 폴더 또는 .pdb에서 .ombtil 대량 생성", "Bulk-compile a .h header directory or .pdb into .ombtil"), this::generateTilDialog),
             button(I18n.t("STL/Rust 생성", "Gen STL/Rust"), I18n.t("파라미터화 MSVC STL(vector/list/map/string/shared_ptr) 및 Rust(Vec/slice) 구조체 자동 생성", "Generate parameterized MSVC STL (vector/list/map/string/shared_ptr) & Rust (Vec/slice) layouts"), this::generateStlDialog),
             button(I18n.t(".h 헤더 임포트", "Import .h"), I18n.t("C/C++ 헤더 파일(.h/.hpp)에서 struct/union/enum/typedef/#define 일괄 로드", "Import structs/unions/enums/typedefs from C/C++ .h/.hpp"), this::importHeaderDialog),
             button(I18n.t("+ 필드 편집", "+ Field"), I18n.t("선택된 구조체/공용체에 필드 추가 또는 타입 변경", "Add or update a field in the selected struct/union"), this::addFieldDialog),
@@ -150,6 +152,56 @@ final class TypesPane {
         ui.detail();
         ui.travel.save(true);
         status.setText("TIL [%s]: struct/union %d · enum %d".formatted(pick, res.structs(), res.enums()));
+    }
+
+    private void loadOmbtilFileDialog() {
+        if (ui.data == null) return;
+        var fc = new JFileChooser();
+        fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("OhMyBinary Type Library (*.ombtil)", "ombtil"));
+        if (fc.showOpenDialog(ui.frame) != JFileChooser.APPROVE_OPTION) return;
+        try {
+            var p = fc.getSelectedFile().toPath();
+            var res = LibPackGenerator.loadTilFile(p, ui.data.types);
+            var apis = LibPackGenerator.loadTilApis(p);
+            Types.registerApiPrototypes(apis);
+            for (String nm : res.names()) {
+                var sd = ui.data.types.structs.get(nm);
+                if (sd != null) ui.data.book.customStructs.put(sd.name(), sd.source());
+                var ed = ui.data.types.enums.get(nm);
+                if (ed != null) ui.data.book.customEnums.put(ed.name(), ed.source());
+            }
+            refresh();
+            ui.viewRevision++;
+            ui.inspector.refreshFormats();
+            ui.pseudo.invalidate();
+            ui.syncedPseudo.invalidate();
+            ui.detail();
+            status.setText(".ombtil loaded: %d structs · %d enums · %d APIs (%s)"
+                .formatted(res.structs(), res.enums(), apis.size(), fc.getSelectedFile().getName()));
+        } catch (java.io.IOException ex) {
+            status.setText(".ombtil load failed: " + ex.getMessage());
+        }
+    }
+
+    private void generateTilDialog() {
+        var inFc = new JFileChooser();
+        inFc.setFileSelectionMode(JFileChooser.FILES_AND_DIRECTORIES);
+        inFc.setDialogTitle(I18n.t("헤더 파일/폴더 또는 PDB 선택", "Select .h/.hpp Header, Directory, or .pdb"));
+        if (inFc.showOpenDialog(ui.frame) != JFileChooser.APPROVE_OPTION) return;
+        var outFc = new JFileChooser();
+        outFc.setSelectedFile(new java.io.File("custom.ombtil"));
+        if (outFc.showSaveDialog(ui.frame) != JFileChooser.APPROVE_OPTION) return;
+        try {
+            var src = inFc.getSelectedFile().toPath();
+            var dst = outFc.getSelectedFile().toPath();
+            var res = src.toString().toLowerCase(java.util.Locale.ROOT).endsWith(".pdb")
+                ? LibPackGenerator.generateTilFromPdb(src, dst)
+                : LibPackGenerator.generateTilFromHeaders(src, dst);
+            status.setText("Generated .ombtil: %d structs · %d enums · %d APIs -> %s"
+                .formatted(res.structs(), res.enums(), res.apiPrototypes(), dst.getFileName()));
+        } catch (java.io.IOException ex) {
+            status.setText(".ombtil generation failed: " + ex.getMessage());
+        }
     }
 
     private void generateStlDialog() {

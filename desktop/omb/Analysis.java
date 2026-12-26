@@ -20,6 +20,8 @@ final class Analysis {
     final Map<Long, List<Ref>> incoming = new ConcurrentHashMap<>(), outgoing = new ConcurrentHashMap<>();
     final Map<Long, List<Ref>> dataIncoming = new ConcurrentHashMap<>();
     final List<Image.Range> ordered;
+    volatile DiskXrefStore diskXrefs;
+    volatile long totalXrefCount;
     volatile boolean partial;
     volatile int count;
     volatile boolean indexing;
@@ -32,6 +34,7 @@ final class Analysis {
     static final int MAX_SCAN_BYTES = 32 * 1024 * 1024;
     static final int MAX_XREFS = 400_000;
     static final int MAX_REFS_PER_TARGET = 4_096;
+    static final int DISK_XREF_FUNC_THRESHOLD = 15_000;
 
     // On-demand LRU caches for Listing & Flow so large binaries stay bounded & instant on tab/navigation switches
     private final Map<Long, Listing> listingCache = Collections.synchronizedMap(new LinkedHashMap<>(MAX_LISTING_CACHE, 0.75f, true) {
@@ -74,8 +77,10 @@ final class Analysis {
             r.origin() == Image.Origin.DISCOVERED ? 4 : 5));
         ordered = List.copyOf(sorted);
 
-        // Check persistent disk index cache (`~/.ohmybinary/cache/<sha256>.ombidx`) for instant large-binary reload
+        // Check persistent disk index cache (`~/.ohmybinary/cache/<sha256>.ombidx` + `.ombx` exhaustive disk XREFs)
         var cachePath = IndexCache.cacheFile(image);
+        var diskPath = DiskXrefStore.storeFile(image);
+        boolean preferDiskXrefs = diskPath != null && shouldUseDiskXrefs();
         var cached = IndexCache.load(cachePath, image);
         if (cached != null) {
             vtables = cached.vtables();
@@ -84,25 +89,36 @@ final class Analysis {
             goRust = GoRustMetadata.scan(image, symbols, vtables);
             dwarf = DwarfReader.parse(image);
             applyAutoSymbols();
-            cached.incoming().forEach((k, v) -> incoming.put(k, Collections.synchronizedList(new ArrayList<>(v))));
-            cached.outgoing().forEach((k, v) -> outgoing.put(k, Collections.synchronizedList(new ArrayList<>(v))));
-            cached.dataIncoming().forEach((k, v) -> dataIncoming.put(k, Collections.synchronizedList(new ArrayList<>(v))));
+            DiskXrefStore openedDisk = diskPath != null ? DiskXrefStore.openIfValid(diskPath, image) : null;
+            if (openedDisk != null) {
+                diskXrefs = openedDisk;
+                totalXrefCount = openedDisk.totalXrefs();
+                count = (int) Math.min(Integer.MAX_VALUE, totalXrefCount);
+                partial = !openedDisk.isComplete();
+            } else if (!preferDiskXrefs) {
+                cached.incoming().forEach((k, v) -> incoming.put(k, Collections.synchronizedList(new ArrayList<>(v))));
+                cached.outgoing().forEach((k, v) -> outgoing.put(k, Collections.synchronizedList(new ArrayList<>(v))));
+                cached.dataIncoming().forEach((k, v) -> dataIncoming.put(k, Collections.synchronizedList(new ArrayList<>(v))));
+                count = cached.count();
+                totalXrefCount = count;
+                partial = cached.partial();
+            }
             catalog.strings.addAll(cached.strings());
             catalog.imports.addAll(cached.imports());
-            count = cached.count();
-            partial = cached.partial();
-            TypePropagator.propagateWholeProgram(this);
-            if (onComplete != null) onComplete.run();
-            return;
+            if (openedDisk != null || !preferDiskXrefs) {
+                TypePropagator.propagateWholeProgram(this);
+                if (onComplete != null) onComplete.run();
+                return;
+            }
         }
 
-        List<Image.Range> toScan = selectScanRanges();
-        indexTotal = toScan.size();
-        if (asyncIndex && !toScan.isEmpty()) {
+        List<Image.Range> toScan = preferDiskXrefs ? List.of() : selectScanRanges();
+        indexTotal = preferDiskXrefs ? (int) ordered.stream().filter(r -> r.origin() != Image.Origin.GAP).count() : toScan.size();
+        if (asyncIndex && (preferDiskXrefs || !toScan.isEmpty())) {
             indexing = true;
             Thread worker = new Thread(() -> {
                 try {
-                    runIndexPipeline(toScan, cachePath, onProgress);
+                    runIndexPipeline(toScan, cachePath, preferDiskXrefs ? diskPath : null, onProgress);
                 } finally {
                     indexing = false;
                     if (!cancelled && onComplete != null) onComplete.run();
@@ -111,13 +127,69 @@ final class Analysis {
             worker.setDaemon(true);
             worker.start();
         } else {
-            runIndexPipeline(toScan, cachePath, null);
+            runIndexPipeline(toScan, cachePath, preferDiskXrefs ? diskPath : null, null);
             if (onComplete != null) onComplete.run();
         }
     }
 
     void cancelIndexing() {
         cancelled = true;
+        closeDiskStore();
+    }
+
+    void closeDiskStore() {
+        DiskXrefStore s = diskXrefs;
+        diskXrefs = null;
+        if (s != null) s.close();
+    }
+
+    boolean isDiskBackedXrefs() {
+        DiskXrefStore s = diskXrefs;
+        return s != null && s.isOpen();
+    }
+
+    long xrefCount() {
+        return totalXrefCount > 0 ? totalXrefCount : count;
+    }
+
+    List<Ref> incomingRefs(long targetRva) {
+        DiskXrefStore s = diskXrefs;
+        if (s != null && s.isOpen()) return s.incoming(targetRva);
+        return incoming.getOrDefault(targetRva, List.of());
+    }
+
+    List<Ref> outgoingRefs(long funcStartRva) {
+        DiskXrefStore s = diskXrefs;
+        if (s != null && s.isOpen()) return s.outgoing(funcStartRva);
+        return outgoing.getOrDefault(funcStartRva, List.of());
+    }
+
+    List<Ref> dataIncomingRefs(long dataRva) {
+        DiskXrefStore s = diskXrefs;
+        if (s != null && s.isOpen()) return s.dataIncoming(dataRva);
+        return dataIncoming.getOrDefault(dataRva, List.of());
+    }
+
+    List<Ref> incomingOrDataRefs(long rva) {
+        var in = incomingRefs(rva);
+        return !in.isEmpty() ? in : dataIncomingRefs(rva);
+    }
+
+    int incomingRefCount(long targetRva) {
+        DiskXrefStore s = diskXrefs;
+        if (s != null && s.isOpen()) return s.incomingCount(targetRva);
+        return incoming.getOrDefault(targetRva, List.of()).size();
+    }
+
+    private boolean shouldUseDiskXrefs() {
+        if (ordered.size() >= DISK_XREF_FUNC_THRESHOLD) return true;
+        long totalBytes = 0;
+        for (var r : ordered) {
+            if (r.origin() == Image.Origin.GAP || r.origin() == Image.Origin.EXAMPLE) continue;
+            totalBytes += r.size();
+            if (totalBytes > MAX_SCAN_BYTES) return true;
+        }
+        return false;
     }
 
     private List<Image.Range> selectScanRanges() {
@@ -131,7 +203,8 @@ final class Analysis {
         return toScan;
     }
 
-    private void runIndexPipeline(List<Image.Range> toScan, java.nio.file.Path cachePath, Runnable onProgress) {
+    private void runIndexPipeline(List<Image.Range> toScan, java.nio.file.Path cachePath,
+                                  java.nio.file.Path diskPath, Runnable onProgress) {
         if (cancelled) return;
         vtables = image.format() == Image.Format.PE ? RttiScanner.scan(image, symbols) : List.of();
         if (cancelled) return;
@@ -142,6 +215,35 @@ final class Analysis {
         dwarf = DwarfReader.parse(image);
         applyAutoSymbols();
         if (onProgress != null) onProgress.run();
+
+        if (diskPath != null) {
+            DiskXrefStore opened = DiskXrefStore.openIfValid(diskPath, image);
+            if (opened == null) {
+                try {
+                    opened = DiskXrefStore.build(diskPath, image, symbols, catalog, () -> cancelled, (done, xrefs) -> {
+                        indexDone = done;
+                        totalXrefCount = xrefs;
+                        count = (int) Math.min(Integer.MAX_VALUE, xrefs);
+                        if (onProgress != null) onProgress.run();
+                    });
+                } catch (java.io.IOException ignored) {
+                    opened = null;
+                }
+            }
+            if (opened != null && !cancelled) {
+                diskXrefs = opened;
+                totalXrefCount = opened.totalXrefs();
+                count = (int) Math.min(Integer.MAX_VALUE, totalXrefCount);
+                partial = !opened.isComplete();
+                catalog.finish(image, symbols.pe);
+                TypePropagator.propagateWholeProgram(this);
+                if (cachePath != null) {
+                    try { IndexCache.save(cachePath, image, this); } catch (java.io.IOException ignored) {}
+                }
+                return;
+            }
+            if (toScan.isEmpty()) toScan = selectScanRanges();
+        }
 
         record CatalogHit(long target, long rva, String asm) {}
         record FuncScan(long start, List<CatalogHit> hits, List<Ref> codeOut, List<Ref> dataOut) {}
@@ -208,6 +310,7 @@ final class Analysis {
 
         // Scan data sections (.rdata / .data) for aligned pointers to known function starts (VTables / callbacks)
         scanDataPointers();
+        totalXrefCount = count;
         catalog.finish(image, symbols.pe);
         TypePropagator.propagateWholeProgram(this);
         if (!cancelled && cachePath != null) {
@@ -217,9 +320,13 @@ final class Analysis {
 
     private void applyAutoSymbols() {
         for (var vt : vtables) {
-            symbols.identifyData(vt.vtableRva(), "vftable_" + vt.className());
+            String vtLabel = vt.subobjectOffset() > 0
+                ? ("vftable_" + vt.className() + "_off_" + Integer.toHexString(vt.subobjectOffset()))
+                : ("vftable_" + vt.className());
+            symbols.identifyData(vt.vtableRva(), vtLabel);
             for (int i = 0; i < vt.methods().size(); i++) {
-                symbols.identifySoft(vt.methods().get(i), vt.className() + "::vfunc_" + i, "MSVC C++ RTTI VTable");
+                symbols.identifySoft(vt.methods().get(i), vt.className() + "::vfunc_" + i,
+                    vt.multipleInheritance() ? "MSVC C++ Multi-Inheritance RTTI VTable" : "MSVC C++ RTTI VTable");
             }
             try { types.registerVTable(vt, symbols); } catch (IllegalArgumentException ignored) {}
         }

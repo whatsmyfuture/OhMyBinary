@@ -17,7 +17,7 @@ final class FunctionSsa {
     enum Kind {
         PARAM, CONST, FCONST,
         ADD, SUB, MUL, MULHI_U, MULHI_S, UDIV, SDIV, UREM, SREM,
-        FADD, FSUB, FMUL, FDIV, FSQRT, FMIN, FMAX, FNEG,
+        FADD, FSUB, FMUL, FDIV, FSQRT, FABS, FMIN, FMAX, FNEG,
         AND, OR, XOR, NOT, NEG, BSWAP, BSR, BSF, POPCNT, TZCNT, LZCNT, SHL, LSHR, ASHR, ROL, ROR,
         ZEXT, SEXT, TRUNC, I2F, F2I, F2F,
         EQ, NE, ULT, ULE, UGT, UGE, SLT, SLE, SGT, SGE,
@@ -59,7 +59,7 @@ final class FunctionSsa {
 
         private static boolean isFloatKind(Kind k) {
             return switch (k) {
-                case FCONST, FADD, FSUB, FMUL, FDIV, FSQRT, FMIN, FMAX, FNEG, I2F, F2F -> true;
+                case FCONST, FADD, FSUB, FMUL, FDIV, FSQRT, FABS, FMIN, FMAX, FNEG, I2F, F2F -> true;
                 default -> false;
             };
         }
@@ -100,12 +100,14 @@ final class FunctionSsa {
     final List<String> detectedNotes = new ArrayList<>();
     final long stackHighWaterMark;
     final AbiAnalyzer.AbiInfo selfAbi;
-    final AbiAnalyzer.RetKind returnKind;
-    final boolean returnsVoid;
+    AbiAnalyzer.RetKind returnKind;
+    boolean returnsVoid;
     final String beforeDump;
     final String afterDump;
     final String llvmIr;
     final int beforeCount, afterCount;
+
+    private int fpuCmpLhs = -1, fpuCmpRhs = -1;
 
     private final Image image;
     private final Symbols symbols;
@@ -497,7 +499,7 @@ final class FunctionSsa {
                             if (!loopMods.contains(reg) && uniq.size() == 1 && vals.size() == ps.size()) {
                                 env.put(reg, vals.getFirst());
                             } else {
-                                boolean isXmm = reg.startsWith("xmm");
+                                boolean isXmm = reg.startsWith("xmm") || reg.startsWith("st");
                                 int phiBits = isXmm ? 64 : ptrBits;
                                 Inst phi = emit(bi, blk.start(), Kind.PHI, phiBits, 0, reg,
                                     vals.stream().mapToInt(Integer::intValue).toArray());
@@ -897,6 +899,15 @@ final class FunctionSsa {
             if (returnKind == AbiAnalyzer.RetKind.INT8 && env.containsKey("rax")) {
                 int al = readReg(bi, rva, Register.AL, env, entryParams);
                 emit(bi, rva, Kind.RET, 8, 0, null, al);
+                return flags;
+            }
+            // x87 FPU ST(0) return (common in x86-32 / legacy x64 floating-point functions)
+            Integer st0 = env.get("st0");
+            if (st0 != null && (returnsVoid || (!env.containsKey("rax") && !env.containsKey("xmm0")))) {
+                returnKind = AbiAnalyzer.RetKind.FLOAT64;
+                returnsVoid = false;
+                Inst r = emit(bi, rva, Kind.RET, 64, 0, null, st0);
+                r.isFloat = true;
                 return flags;
             }
             Integer retVal = returnsVoid ? null : env.get("rax");
@@ -1357,6 +1368,12 @@ final class FunctionSsa {
             return new FlagState(Kind.FSUB, a, b, fb);
         }
 
+        // x87 Floating-Point Stack (ST0..ST7) SSA lifting -> clean double C99
+        FlagState[] x87Flags = {flags};
+        if (tryLiftX87(bi, line, ins, m, env, entryParams, stackCache, regSpAlias, sp, fp, x87Flags)) {
+            return x87Flags[0];
+        }
+
         // MOV / MOVZX / MOVSX / MOVSXD / MOVD / MOVQ / XMM+YMM integer moves
         if (m == Mnemonic.MOV || m == Mnemonic.MOVDQA || m == Mnemonic.MOVDQU || m == Mnemonic.MOVD || m == Mnemonic.MOVQ
                 || m == Mnemonic.VMOVDQA || m == Mnemonic.VMOVDQU || m == Mnemonic.VMOVD || m == Mnemonic.VMOVQ) {
@@ -1725,6 +1742,222 @@ final class FunctionSsa {
         emit(bi, rva, Kind.ASM, 0, 0, line.asm());
         stackCache.clear();
         return null;
+    }
+
+    private static int stIndex(int reg) {
+        return (reg >= Register.ST0 && reg <= Register.ST7) ? (reg - Register.ST0) : -1;
+    }
+
+    private void fpuPush(Map<String, Integer> env, int valId) {
+        for (int i = 7; i >= 1; i--) {
+            Integer prev = env.get("st" + (i - 1));
+            if (prev != null) env.put("st" + i, prev);
+            else env.remove("st" + i);
+        }
+        env.put("st0", valId);
+    }
+
+    private void fpuPop(Map<String, Integer> env) {
+        for (int i = 0; i < 7; i++) {
+            Integer next = env.get("st" + (i + 1));
+            if (next != null) env.put("st" + i, next);
+            else env.remove("st" + i);
+        }
+        env.remove("st7");
+    }
+
+    private int fpuRead(int bi, long rva, int idx, Map<String, Integer> env, Map<String, Integer> entryParams) {
+        String key = "st" + Math.clamp(idx, 0, 7);
+        Integer v = env.get(key);
+        if (v != null) return v;
+        int p = entryParams.computeIfAbsent(key, k -> {
+            liveInRegs.add(k);
+            Inst node = emit(0, entryRva, Kind.PARAM, 64, 0, k);
+            node.isFloat = true;
+            return node.id;
+        });
+        env.put(key, p);
+        return p;
+    }
+
+    private int liftX87MemFloatRead(int bi, Listing.Line line, Instruction ins, int opIdx,
+                                    Map<String, Integer> env, Map<String, Integer> entryParams,
+                                    Map<Long, Integer> stackCache, Map<String, Long> regSpAlias, Long sp, Long fp) {
+        int memB = memSizeBits(ins.getMemorySize(), 64);
+        int fb = (memB == 32) ? 32 : 64;
+        int v = liftFloatRead(bi, line, ins, opIdx, fb, env, entryParams, stackCache, regSpAlias, sp, fp);
+        return fb == 32 ? emit(bi, line.rva(), Kind.F2F, 64, 0, null, v).id : v;
+    }
+
+    private int liftX87MemIntRead(int bi, Listing.Line line, Instruction ins, int opIdx,
+                                  Map<String, Integer> env, Map<String, Integer> entryParams,
+                                  Map<Long, Integer> stackCache, Map<String, Long> regSpAlias, Long sp, Long fp) {
+        int mb = Math.max(16, Math.min(64, memSizeBits(ins.getMemorySize(), 32)));
+        int iv = liftReadOperand(bi, line, ins, opIdx, mb, env, entryParams, stackCache, regSpAlias, sp, fp);
+        return emit(bi, line.rva(), Kind.I2F, 64, 0, null, iv).id;
+    }
+
+    private boolean tryLiftX87(int bi, Listing.Line line, Instruction ins, int m,
+                               Map<String, Integer> env, Map<String, Integer> entryParams,
+                               Map<Long, Integer> stackCache, Map<String, Long> regSpAlias,
+                               Long sp, Long fp, FlagState[] flagsOut) {
+        long rva = line.rva();
+        switch (m) {
+            case Mnemonic.FNOP, Mnemonic.WAIT, Mnemonic.FNCLEX, Mnemonic.FCLEX -> { return true; }
+            case Mnemonic.FINCSTP -> { fpuPop(env); return true; }
+            case Mnemonic.FDECSTP -> { fpuPush(env, emit(bi, rva, Kind.FCONST, 64, 0L, null).id); return true; }
+            case Mnemonic.FFREE -> {
+                int si = ins.getOpCount() >= 1 && ins.getOp0Kind() == OpKind.REGISTER ? stIndex(ins.getOp0Register()) : 0;
+                if (si >= 0) env.remove("st" + si);
+                return true;
+            }
+            case Mnemonic.FLDZ -> { fpuPush(env, emit(bi, rva, Kind.FCONST, 64, Double.doubleToRawLongBits(0.0), null).id); return true; }
+            case Mnemonic.FLD1 -> { fpuPush(env, emit(bi, rva, Kind.FCONST, 64, Double.doubleToRawLongBits(1.0), null).id); return true; }
+            case Mnemonic.FLDPI -> { fpuPush(env, emit(bi, rva, Kind.FCONST, 64, Double.doubleToRawLongBits(Math.PI), null).id); return true; }
+            case Mnemonic.FLDL2E -> { fpuPush(env, emit(bi, rva, Kind.FCONST, 64, Double.doubleToRawLongBits(1.4426950408889634), null).id); return true; }
+            case Mnemonic.FLDL2T -> { fpuPush(env, emit(bi, rva, Kind.FCONST, 64, Double.doubleToRawLongBits(3.321928094887362), null).id); return true; }
+            case Mnemonic.FLDLG2 -> { fpuPush(env, emit(bi, rva, Kind.FCONST, 64, Double.doubleToRawLongBits(0.3010299956639812), null).id); return true; }
+            case Mnemonic.FLDLN2 -> { fpuPush(env, emit(bi, rva, Kind.FCONST, 64, Double.doubleToRawLongBits(0.6931471805599453), null).id); return true; }
+            case Mnemonic.FLD -> {
+                if (ins.getOpCount() != 1) return false;
+                int v = ins.getOp0Kind() == OpKind.REGISTER
+                    ? fpuRead(bi, rva, Math.max(0, stIndex(ins.getOp0Register())), env, entryParams)
+                    : liftX87MemFloatRead(bi, line, ins, 0, env, entryParams, stackCache, regSpAlias, sp, fp);
+                fpuPush(env, v);
+                return true;
+            }
+            case Mnemonic.FILD -> {
+                if (ins.getOpCount() != 1 || ins.getOp0Kind() != OpKind.MEMORY) return false;
+                fpuPush(env, liftX87MemIntRead(bi, line, ins, 0, env, entryParams, stackCache, regSpAlias, sp, fp));
+                return true;
+            }
+            case Mnemonic.FST, Mnemonic.FSTP -> {
+                if (ins.getOpCount() != 1) return false;
+                int top = fpuRead(bi, rva, 0, env, entryParams);
+                if (ins.getOp0Kind() == OpKind.REGISTER) {
+                    int di = stIndex(ins.getOp0Register());
+                    if (di >= 0) env.put("st" + di, top);
+                } else if (ins.getOp0Kind() == OpKind.MEMORY) {
+                    int fb = memSizeBits(ins.getMemorySize(), 64) == 32 ? 32 : 64;
+                    int storeVal = fb == 32 ? emit(bi, rva, Kind.F2F, 32, 0, null, top).id : top;
+                    int addr = liftMemAddr(bi, line, ins, env, entryParams, regSpAlias, sp, fp);
+                    emit(bi, rva, Kind.STORE, fb, 0, null, addr, storeVal);
+                    Long slot = resolveStackSlot(ins, sp, fp, regSpAlias);
+                    if (slot != null) putStackCache(stackCache, slot, storeVal, fb);
+                    else stackCache.clear();
+                }
+                if (m == Mnemonic.FSTP) fpuPop(env);
+                return true;
+            }
+            case Mnemonic.FIST, Mnemonic.FISTP, Mnemonic.FISTTP -> {
+                if (ins.getOpCount() != 1 || ins.getOp0Kind() != OpKind.MEMORY) return false;
+                int top = fpuRead(bi, rva, 0, env, entryParams);
+                int ib = Math.max(16, Math.min(64, memSizeBits(ins.getMemorySize(), 32)));
+                int iv = emit(bi, rva, Kind.F2I, ib, 0, null, top).id;
+                int addr = liftMemAddr(bi, line, ins, env, entryParams, regSpAlias, sp, fp);
+                emit(bi, rva, Kind.STORE, ib, 0, null, addr, iv);
+                Long slot = resolveStackSlot(ins, sp, fp, regSpAlias);
+                if (slot != null) putStackCache(stackCache, slot, iv, ib);
+                else stackCache.clear();
+                if (m != Mnemonic.FIST) fpuPop(env);
+                return true;
+            }
+            case Mnemonic.FCHS -> {
+                int top = fpuRead(bi, rva, 0, env, entryParams);
+                env.put("st0", emit(bi, rva, Kind.FNEG, 64, 0, null, top).id);
+                return true;
+            }
+            case Mnemonic.FABS -> {
+                int top = fpuRead(bi, rva, 0, env, entryParams);
+                env.put("st0", emit(bi, rva, Kind.FABS, 64, 0, null, top).id);
+                return true;
+            }
+            case Mnemonic.FSQRT -> {
+                int top = fpuRead(bi, rva, 0, env, entryParams);
+                env.put("st0", emit(bi, rva, Kind.FSQRT, 64, 0, null, top).id);
+                return true;
+            }
+            case Mnemonic.FXCH -> {
+                int di = ins.getOpCount() >= 1 && ins.getOp0Kind() == OpKind.REGISTER ? Math.max(1, stIndex(ins.getOp0Register())) : 1;
+                int a = fpuRead(bi, rva, 0, env, entryParams);
+                int b = fpuRead(bi, rva, di, env, entryParams);
+                env.put("st0", b);
+                env.put("st" + di, a);
+                return true;
+            }
+            case Mnemonic.FADD, Mnemonic.FADDP, Mnemonic.FIADD,
+                 Mnemonic.FSUB, Mnemonic.FSUBP, Mnemonic.FSUBR, Mnemonic.FSUBRP, Mnemonic.FISUB, Mnemonic.FISUBR,
+                 Mnemonic.FMUL, Mnemonic.FMULP, Mnemonic.FIMUL,
+                 Mnemonic.FDIV, Mnemonic.FDIVP, Mnemonic.FDIVR, Mnemonic.FDIVRP, Mnemonic.FIDIV, Mnemonic.FIDIVR -> {
+                Kind op = switch (m) {
+                    case Mnemonic.FADD, Mnemonic.FADDP, Mnemonic.FIADD -> Kind.FADD;
+                    case Mnemonic.FMUL, Mnemonic.FMULP, Mnemonic.FIMUL -> Kind.FMUL;
+                    case Mnemonic.FDIV, Mnemonic.FDIVP, Mnemonic.FDIVR, Mnemonic.FDIVRP, Mnemonic.FIDIV, Mnemonic.FIDIVR -> Kind.FDIV;
+                    default -> Kind.FSUB;
+                };
+                boolean rev = m == Mnemonic.FSUBR || m == Mnemonic.FSUBRP || m == Mnemonic.FISUBR
+                    || m == Mnemonic.FDIVR || m == Mnemonic.FDIVRP || m == Mnemonic.FIDIVR;
+                boolean pop = m == Mnemonic.FADDP || m == Mnemonic.FSUBP || m == Mnemonic.FSUBRP
+                    || m == Mnemonic.FMULP || m == Mnemonic.FDIVP || m == Mnemonic.FDIVRP;
+                boolean intMem = m == Mnemonic.FIADD || m == Mnemonic.FISUB || m == Mnemonic.FISUBR
+                    || m == Mnemonic.FIMUL || m == Mnemonic.FIDIV || m == Mnemonic.FIDIVR;
+                int dstIdx = 0, lhs, rhs;
+                if (ins.getOpCount() == 1 && ins.getOp0Kind() == OpKind.MEMORY) {
+                    lhs = fpuRead(bi, rva, 0, env, entryParams);
+                    rhs = intMem
+                        ? liftX87MemIntRead(bi, line, ins, 0, env, entryParams, stackCache, regSpAlias, sp, fp)
+                        : liftX87MemFloatRead(bi, line, ins, 0, env, entryParams, stackCache, regSpAlias, sp, fp);
+                } else if (ins.getOpCount() == 2 && ins.getOp0Kind() == OpKind.REGISTER && ins.getOp1Kind() == OpKind.REGISTER) {
+                    dstIdx = Math.max(0, stIndex(ins.getOp0Register()));
+                    int srcIdx = Math.max(0, stIndex(ins.getOp1Register()));
+                    lhs = fpuRead(bi, rva, dstIdx, env, entryParams);
+                    rhs = fpuRead(bi, rva, srcIdx, env, entryParams);
+                } else {
+                    dstIdx = pop ? 1 : 0;
+                    lhs = fpuRead(bi, rva, dstIdx, env, entryParams);
+                    rhs = fpuRead(bi, rva, pop ? 0 : 1, env, entryParams);
+                }
+                int res = rev ? emit(bi, rva, op, 64, 0, null, rhs, lhs).id
+                    : emit(bi, rva, op, 64, 0, null, lhs, rhs).id;
+                env.put("st" + dstIdx, res);
+                if (pop) fpuPop(env);
+                return true;
+            }
+            case Mnemonic.FCOMI, Mnemonic.FCOMIP, Mnemonic.FUCOMI, Mnemonic.FUCOMIP -> {
+                int rhsIdx = ins.getOpCount() >= 2 ? Math.max(0, stIndex(ins.getOp1Register()))
+                    : (ins.getOpCount() == 1 ? Math.max(0, stIndex(ins.getOp0Register())) : 1);
+                int lhs = fpuRead(bi, rva, 0, env, entryParams);
+                int rhs = fpuRead(bi, rva, rhsIdx, env, entryParams);
+                flagsOut[0] = new FlagState(Kind.FSUB, lhs, rhs, 64);
+                if (m == Mnemonic.FCOMIP || m == Mnemonic.FUCOMIP) fpuPop(env);
+                return true;
+            }
+            case Mnemonic.FCOM, Mnemonic.FCOMP, Mnemonic.FCOMPP, Mnemonic.FUCOM, Mnemonic.FUCOMP, Mnemonic.FUCOMPP -> {
+                int lhs = fpuRead(bi, rva, 0, env, entryParams);
+                int rhs;
+                if (ins.getOpCount() >= 1 && ins.getOp0Kind() == OpKind.MEMORY) {
+                    rhs = liftX87MemFloatRead(bi, line, ins, 0, env, entryParams, stackCache, regSpAlias, sp, fp);
+                } else if (ins.getOpCount() >= 1 && ins.getOp0Kind() == OpKind.REGISTER) {
+                    rhs = fpuRead(bi, rva, Math.max(0, stIndex(ins.getOp0Register())), env, entryParams);
+                } else {
+                    rhs = fpuRead(bi, rva, 1, env, entryParams);
+                }
+                fpuCmpLhs = lhs;
+                fpuCmpRhs = rhs;
+                if (m == Mnemonic.FCOMP || m == Mnemonic.FUCOMP) fpuPop(env);
+                else if (m == Mnemonic.FCOMPP || m == Mnemonic.FUCOMPP) { fpuPop(env); fpuPop(env); }
+                return true;
+            }
+            case Mnemonic.FNSTSW, Mnemonic.FSTSW -> { return true; }
+            case Mnemonic.SAHF -> {
+                if (fpuCmpLhs >= 0 && fpuCmpRhs >= 0) {
+                    flagsOut[0] = new FlagState(Kind.FSUB, fpuCmpLhs, fpuCmpRhs, 64);
+                    return true;
+                }
+                return false;
+            }
+            default -> { return false; }
+        }
     }
 
     private int liftFloatRead(int bi, Listing.Line line, Instruction ins, int opIndex, int floatBits,
@@ -3472,6 +3705,21 @@ final class FunctionSsa {
                             a.args[0], emitConst(inst.block, inst.rva, inst.bits, combined).id).id;
                     }
                 }
+                // Bitfield extraction folding: `((x << shL) >>> shR)` -> `(x >>> (shR - shL)) & mask(bits - shR)`
+                if (inst.kind == Kind.LSHR && a.kind == Kind.SHL && a.args.length == 2 && a.bits == inst.bits
+                        && all.get(a.args[1]).kind == Kind.CONST) {
+                    long shL = all.get(a.args[1]).imm & (inst.bits == 64 ? 63L : 31L);
+                    long shR = k & (inst.bits == 64 ? 63L : 31L);
+                    if (shL > 0 && shR >= shL && shR < inst.bits) {
+                        int fieldBits = (int) (inst.bits - shR);
+                        long fieldMask = maskBits(-1L, fieldBits);
+                        int shifted = (shR == shL) ? a.args[0]
+                            : emit(inst.block, inst.rva, Kind.LSHR, inst.bits, 0, null,
+                                a.args[0], emitConst(inst.block, inst.rva, inst.bits, shR - shL).id).id;
+                        return emit(inst.block, inst.rva, Kind.AND, inst.bits, 0, null,
+                            shifted, emitConst(inst.block, inst.rva, inst.bits, fieldMask).id).id;
+                    }
+                }
                 // Fold `STACK_ADDR(s) + c` / `STACK_ADDR(s) - c` -> `STACK_ADDR(s ± c)` (eliminates shifted-rbp `&local_47 - 0x21`!)
                 if ((inst.kind == Kind.ADD || inst.kind == Kind.SUB) && a.kind == Kind.STACK_ADDR && inst.bits == ptrBits) {
                     long delta = inst.kind == Kind.ADD ? b.imm : -b.imm;
@@ -4478,6 +4726,8 @@ final class FunctionSsa {
                         "%%v%d = %s %s %s, %s".formatted(inst.id, inst.kind.name().toLowerCase(Locale.ROOT),
                             llvmType(inst), llvmRef(inst.args[0]), llvmRef(inst.args[1])));
                     case FSQRT -> sb.append("%%v%d = call %s @llvm.sqrt.%s(%s %s)".formatted(
+                        inst.id, llvmType(inst), inst.bits == 32 ? "f32" : "f64", llvmType(inst), llvmRef(inst.args[0])));
+                    case FABS -> sb.append("%%v%d = call %s @llvm.fabs.%s(%s %s)".formatted(
                         inst.id, llvmType(inst), inst.bits == 32 ? "f32" : "f64", llvmType(inst), llvmRef(inst.args[0])));
                     case FNEG -> sb.append("%%v%d = fneg %s %s".formatted(inst.id, llvmType(inst), llvmRef(inst.args[0])));
                     case I2F -> sb.append("%%v%d = sitofp i%d %s to %s".formatted(inst.id, all.get(inst.args[0]).bits, llvmRef(inst.args[0]), llvmType(inst)));

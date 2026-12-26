@@ -113,8 +113,8 @@ final class Xrefs {
 
     private void loadRange(Analysis data, Image.Range r) {
         shownRange = r;
-        from = data.incoming.getOrDefault(r.start(), List.of());
-        to = data.outgoing.getOrDefault(r.start(), List.of());
+        from = data.incomingRefs(r.start());
+        to = data.outgoingRefs(r.start());
         updateHeader();
         applyFilter();
         tabs.setSelectedIndex(shownFrom.isEmpty() && !shownTo.isEmpty() ? 1 : 0);

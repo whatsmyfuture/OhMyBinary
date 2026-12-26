@@ -1,9 +1,9 @@
-param([string]$Archive='release\OhMyBinary-2.1.0.zip')
+param([string]$Archive='release\OhMyBinary-3.0.0.zip')
 $ErrorActionPreference='Stop'
 $dir=Join-Path (Resolve-Path 'build') ('GUI package '+[guid]::NewGuid().ToString('N'))
 Expand-Archive -LiteralPath $Archive -DestinationPath $dir
 $app=Join-Path $dir 'OhMyBinary'
-if (!(Test-Path (Join-Path $app 'LICENSE'))) { throw 'Packaged app is missing LICENSE (AGPL-3.0)' }
+if (!(Test-Path (Join-Path $app 'LICENSE'))) { throw 'Packaged app is missing LICENSE (MITNC-1.0)' }
 $sample=Join-Path $HOME 'Downloads\rustpj.exe'
 $hash=(Get-FileHash -LiteralPath $sample).Hash
 $cmd=Join-Path $app 'RustSample.cmd'

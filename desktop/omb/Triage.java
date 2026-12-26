@@ -62,15 +62,22 @@ final class Triage {
     static MetricsReport analyzeMetrics(Analysis data) {
         Image image = data.image;
         Map<Long, Set<Long>> uniqueCallerMap = new HashMap<>();
-        for (var e : data.incoming.entrySet()) {
-            Set<Long> callers = new HashSet<>();
-            for (var ref : e.getValue()) {
-                if ("call".equals(ref.kind())) {
-                    var src = image.at(ref.from());
-                    callers.add(src != null ? src.start() : ref.from());
-                }
+        Map<Long, Integer> diskUniqueCallers = new HashMap<>();
+        if (data.isDiskBackedXrefs()) {
+            for (var top : data.diskXrefs.topCalledTargets()) {
+                diskUniqueCallers.put(top.rva(), top.uniqueCallers());
             }
-            if (!callers.isEmpty()) uniqueCallerMap.put(e.getKey(), callers);
+        } else {
+            for (var e : data.incoming.entrySet()) {
+                Set<Long> callers = new HashSet<>();
+                for (var ref : e.getValue()) {
+                    if ("call".equals(ref.kind())) {
+                        var src = image.at(ref.from());
+                        callers.add(src != null ? src.start() : ref.from());
+                    }
+                }
+                if (!callers.isEmpty()) uniqueCallerMap.put(e.getKey(), callers);
+            }
         }
 
         List<Image.Range> candidates = new ArrayList<>();
@@ -90,7 +97,9 @@ final class Triage {
             double flat = blocks >= 4 ? flow.flatteningScore() : 0.0;
             boolean overlap = hasInstructionOverlap(rows);
             double uncommon = uncommon3GramScore(rows, image.isa());
-            int uCallers = uniqueCallerMap.getOrDefault(r.start(), Set.of()).size();
+            int uCallers = data.isDiskBackedXrefs()
+                ? diskUniqueCallers.getOrDefault(r.start(), data.incomingRefCount(r.start()))
+                : uniqueCallerMap.getOrDefault(r.start(), Set.of()).size();
             String exitOp = rows.getLast().op();
             return new FuncMetric(r.start(), data.symbols.name(r.start()), blocks, rows.size(),
                 cc, avgInsn, flat, overlap, uncommon, uCallers, exitOp);

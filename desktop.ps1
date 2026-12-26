@@ -1,7 +1,7 @@
 param(
     [ValidateSet('build','run','test','package')][string]$Action='run',
     [string]$File,
-    [string]$Destination='release\OhMyBinary-2.1.0'
+    [string]$Destination='release\OhMyBinary-3.0.0'
 )
 $ErrorActionPreference='Stop'
 function Run([string]$Tool,[string[]]$Options) {
@@ -45,7 +45,7 @@ switch ($Action) {
     'package' {
         $dest=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
         if ((Test-Path $dest) -or (Test-Path "$dest.zip")) {throw 'Choose an unused -Destination path.'}
-        Run jpackage @('--type','app-image','--name','OhMyBinary','--app-version','2.1.0',
+        Run jpackage @('--type','app-image','--name','OhMyBinary','--app-version','3.0.0',
             '--input',"$stage\app",'--main-jar','studio.jar','--main-class','omb.Studio',
             '--add-modules','java.desktop,java.logging,jdk.charsets,jdk.unsupported,java.management,java.prefs,java.compiler,jdk.httpserver',
             '--java-options','--enable-native-access=ALL-UNNAMED','--dest',$dest)

@@ -645,11 +645,13 @@ final class Types {
         return importHeader(hdr);
     }
 
-    /** Auto-register C++ RTTI VTable struct (`Class_vtable`) + base class struct (`Class { Class_vtable* vtable; }`). */
+    /** Auto-register C++ RTTI VTable struct (`Class_vtable`) + multi-inheritance class struct layout. */
     StructDef registerVTable(RttiScanner.VTableInfo vt, Symbols symbols) {
         if (vt == null || vt.methods().isEmpty()) return null;
         String safeCls = sanitizeTypeName(vt.className());
-        String vtName = safeCls + "_vtable";
+        String vtName = vt.subobjectOffset() > 0
+            ? (safeCls + "_off_" + Integer.toHexString(vt.subobjectOffset()) + "_vtable")
+            : (safeCls + "_vtable");
         var sb = new StringBuilder("struct ").append(vtName).append(" {\n");
         Set<String> usedNames = new HashSet<>();
         for (int i = 0; i < vt.methods().size(); i++) {
@@ -664,9 +666,18 @@ final class Types {
         }
         sb.append("};");
         StructDef vtDef = define(sb.toString());
-        vtablesByClass.put(safeCls, vt);
-        vtablesByClass.put(vt.className(), vt);
-        if (!structs.containsKey(safeCls)) {
+        if (vt.subobjectOffset() == 0) {
+            vtablesByClass.put(safeCls, vt);
+            vtablesByClass.put(vt.className(), vt);
+            if (!vt.bases().isEmpty()) {
+                try { define(RttiScanner.synthesizeClassStruct(vt, ptrSize)); }
+                catch (IllegalArgumentException ignored) {
+                    if (!structs.containsKey(safeCls)) define("struct " + safeCls + " {\n    " + vtName + "* vtable;\n};");
+                }
+            } else if (!structs.containsKey(safeCls)) {
+                define("struct " + safeCls + " {\n    " + vtName + "* vtable;\n};");
+            }
+        } else if (!structs.containsKey(safeCls)) {
             define("struct " + safeCls + " {\n    " + vtName + "* vtable;\n};");
         }
         return vtDef;
@@ -928,8 +939,20 @@ final class Types {
             };""".formatted(safe, elemType));
     }
 
+    private static final java.util.concurrent.ConcurrentHashMap<String, String> CUSTOM_API_PROTOTYPES =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    static void registerApiPrototypes(Map<String, String> apis) {
+        if (apis == null || apis.isEmpty()) return;
+        for (var e : apis.entrySet()) {
+            if (e.getKey() != null && !e.getKey().isBlank() && e.getValue() != null && !e.getValue().isBlank()) {
+                CUSTOM_API_PROTOTYPES.put(e.getKey().strip(), e.getValue().strip());
+            }
+        }
+    }
+
     /**
-     * Rolf Rolles `PrintTypeSignature(apiName)` — one-click Win32 / ntdll / CRT API prototype resolver
+     * Rolf Rolles `PrintTypeSignature(apiName)` — one-click Win32 / ntdll / CRT / .ombtil API prototype resolver
      * for dynamic `GetProcAddress` / API-hashing indirect call casting (`Alt+Y`).
      */
     static String lookupApiSignature(String apiName) {
@@ -937,11 +960,15 @@ final class Types {
         String clean = apiName.strip();
         int bang = clean.lastIndexOf('!');
         if (bang >= 0) clean = clean.substring(bang + 1);
-        return API_PROTOTYPES.get(clean);
+        String custom = CUSTOM_API_PROTOTYPES.get(clean);
+        return custom != null ? custom : API_PROTOTYPES.get(clean);
     }
 
     static List<String> knownApiSignatureNames() {
-        return List.copyOf(API_PROTOTYPES.keySet());
+        if (CUSTOM_API_PROTOTYPES.isEmpty()) return List.copyOf(API_PROTOTYPES.keySet());
+        Set<String> all = new LinkedHashSet<>(API_PROTOTYPES.keySet());
+        all.addAll(CUSTOM_API_PROTOTYPES.keySet());
+        return List.copyOf(all);
     }
 
     private static String sanitizeSuffix(String s) {
